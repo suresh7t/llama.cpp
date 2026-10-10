@@ -640,6 +640,10 @@ struct common_params {
         bool cpu_share     = false;
     } moe_cache_fit_keep;
 
+    std::string moe_provider;
+    std::string moe_provider_args;
+    std::map<std::string, std::string> moe_provider_params;
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)
