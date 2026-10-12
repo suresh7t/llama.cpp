@@ -25,6 +25,7 @@ struct llama_hadamard;
 
 class llama_moe_cache;
 struct llama_weight_scales;
+struct llama_moe_provider_api;
 
 struct llama_memory_context_i;
 
@@ -910,6 +911,8 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
 
+    const llama_moe_provider_api * moe_provider = nullptr;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -1182,6 +1185,7 @@ struct llm_graph_context {
     const llama_moe_cache        * moe_cache;
 
     const llama_hadamard * hdmd;
+    const llama_moe_provider_api * moe_provider;
 
     ggml_tensor * layer_inp_dev;
     ggml_tensor * layer_inp_src;

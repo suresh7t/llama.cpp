@@ -6,6 +6,7 @@
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
+#include "llama-moe-provider.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1807,6 +1808,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cross            (params.cross),
     moe_cache        (params.moe_cache),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
+    moe_provider     (params.moe_provider),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
@@ -2597,6 +2599,39 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // host experts: compute the ids on the device, as the router ids are, because the MoE cache and the expert copy read them there
         if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
             selected_experts = ggml_cont(ctx0, selected_experts);
+        }
+    }
+
+    // a MoE provider can compute the routed experts for single-token decode
+    // the stock path stays for anything that the provider interface does not carry
+    // the ubatch size matters, the last layer can have a single row left in a larger ubatch
+    if (moe_provider != nullptr && moe_provider->build_moe_layer != nullptr && ubatch.n_tokens == 1 && n_tokens == 1 &&
+            !weight_before_ffn && !cparams.warmup &&
+            !up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b &&
+            (loras == nullptr || loras->empty())) {
+        const llama_moe_layer_request req = {
+            /*.ctx              =*/ ctx0,
+            /*.gf               =*/ gf,
+            /*.cur              =*/ cur,
+            /*.selected_experts =*/ selected_experts,
+            /*.weights          =*/ weights,
+            /*.gate_exps        =*/ gate_exps,
+            /*.up_exps          =*/ up_exps,
+            /*.down_exps        =*/ down_exps,
+            /*.gate_up_exps     =*/ gate_up_exps,
+            /*.il               =*/ il,
+            /*.n_expert         =*/ (int32_t) n_expert,
+            /*.n_expert_used    =*/ (int32_t) n_expert_used,
+            /*.n_tokens         =*/ (int32_t) n_tokens,
+            /*.ffn_op           =*/ type_op == LLM_FFN_SILU ? LLAMA_MOE_FFN_SILU : LLAMA_MOE_FFN_OTHER,
+            /*.swiglu_clamp     =*/ il >= 0 ? hparams.swiglu_clamp_exp[il] : 0.0f,
+        };
+
+        ggml_tensor * moe_out = moe_provider->build_moe_layer(moe_provider->handle, &req);
+        if (moe_out != nullptr) {
+            ggml_build_forward_expand(gf, moe_out);
+            cb(moe_out, "ffn_moe_out", il);
+            return moe_out;
         }
     }
 
