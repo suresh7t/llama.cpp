@@ -1063,6 +1063,8 @@ struct llama_model {
 
     bool has_tensor_overrides() const;
 
+    const struct llama_moe_provider_api * moe_provider() const { return params.moe_provider; }
+
     const struct ggml_tensor * get_tensor(const char * name) const;
 
     // the RoPE of a layer, used by both the model graph and the K-shift
