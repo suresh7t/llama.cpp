@@ -160,6 +160,9 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+// the MoE provider of the model (the one in llama_model_params::moe_provider), NULL when it has none
+LLAMA_API const struct llama_moe_provider_api * llama_model_get_moe_provider(const struct llama_model * model);
+
 //
 // model/context data extraction
 //
