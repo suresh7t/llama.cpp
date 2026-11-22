@@ -209,6 +209,9 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
 // Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
 LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
 
+// the MoE provider of the model (the one in llama_model_params::moe_provider), NULL when it has none
+LLAMA_API const struct llama_moe_provider_api * llama_model_get_moe_provider(const struct llama_model * model);
+
 //
 // model/context data extraction
 //
