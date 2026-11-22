@@ -641,6 +641,13 @@ llama_context::llama_context(
 
         cparams.pipeline_parallel = pipeline_parallel;
 
+        // an MTP draft context may be launched behind the target's graph (fused speculative rounds, LLAMA_MTP_FUSED=0 turns
+        // them off): with events the scheduler copies its inputs without waiting for its stream, which waits for the target
+        {
+            const char * env = getenv("LLAMA_MTP_FUSED");
+            sched_events = !pipeline_parallel && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && (env == nullptr || atoi(env) != 0);
+        }
+
         if (cparams.pipeline_parallel) {
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
@@ -1025,7 +1032,7 @@ void llama_context::sched_reserve() {
 
     sched_new({
         /*.max_nodes  =*/ max_nodes,
-        /*.parallel   =*/ cparams.pipeline_parallel,
+        /*.parallel   =*/ cparams.pipeline_parallel || sched_events,
         /*.op_offload =*/ cparams.op_offload,
     });
 
@@ -2162,6 +2169,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        // MTP bridge source: a verify window keeps its greedy tokens and h rows on the device for a draft context.
+        // the condition depends only on the graph parameters, so a reused graph has the same nodes
+        if (bridge_src && res->t_logits && res->t_h_nextn && ubatch.n_tokens <= 4 && n_outputs == (int32_t) ubatch.n_tokens &&
+                res->t_logits->type == GGML_TYPE_F32 && ggml_is_contiguous(res->t_logits) && res->t_logits->ne[1] == ubatch.n_tokens &&
+                res->t_h_nextn->type == GGML_TYPE_F32 && ggml_is_contiguous(res->t_h_nextn) && res->t_h_nextn->ne[1] == ubatch.n_tokens) {
+            ggml_tensor * tok = ggml_argmax(res->get_ctx(), res->t_logits);
+            ggml_set_name(tok, "bridge_tok");
+            ggml_set_output(tok);
+            ggml_build_forward_expand(gf, tok);
+            res->t_bridge_tok = tok;
+            res->t_bridge_h   = res->t_h_nextn;
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
@@ -2196,6 +2216,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+
+    // the bridge is for one ubatch; a graph that could not read it computed the placeholder rows
+    if (cparams.bridge_rows > 0 && res->t_bridge_in_tok == nullptr) {
+        if (getenv("LLAMA_BRIDGE_DEBUG")) {
+            fprintf(stderr, "bridge: the graph did not read the bridge (n_tokens %u at pos %d, outputs %d%d, rows %d from %d, token %d, n_seqs %u n_seq_tokens %u)\n",
+                    ubatch.n_tokens, ubatch.pos[0], ubatch.output[0], ubatch.n_tokens > 1 ? ubatch.output[1] : -1,
+                    cparams.bridge_rows, cparams.bridge_row0, ubatch.token != nullptr, ubatch.n_seqs, ubatch.n_seq_tokens);
+        }
+        bridge_last_ok = false;
+    }
+    cparams.bridge_rows = 0;
+
+    // work that can be queued behind this graph (a draft decode) is launched before the provider waits for the device
+    if (bridge_post_launch != nullptr && status == GGML_STATUS_SUCCESS && ubatch.n_tokens > 0) {
+        bridge_post_launch(bridge_post_launch_ud, (int32_t) ubatch.n_tokens, ubatch.pos[0],
+                ubatch.n_seqs_unq == 1 ? ubatch.seq_id_unq[0] : -1);
+    }
 
     if (moe_provider != nullptr && moe_provider->decode_end != nullptr) {
         moe_provider->decode_end(moe_provider->handle);
@@ -5667,4 +5704,144 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+//
+// MTP bridge
+//
+
+ggml_backend_t llama_context::bridge_backend_of(const ggml_tensor * t) const {
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    if (buf == nullptr || ggml_backend_buffer_is_host(buf)) {
+        return nullptr;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched.get()); ++i) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched.get(), i);
+        if (ggml_backend_get_device(b) == dev) {
+            return b;
+        }
+    }
+    return nullptr;
+}
+
+bool llama_context::bridge_prepare(llama_context * src, int32_t dst_row, int32_t n_rows) {
+    cparams.bridge_rows = 0;
+    const llm_graph_result * res_src = src->gf_res_prev_active;
+    static const bool dbg = getenv("LLAMA_BRIDGE_DEBUG") != nullptr;
+    if (dbg) {
+        static int n_dbg = 0;
+        if (n_dbg++ < 3) {
+            const ggml_tensor * t = res_src ? res_src->t_bridge_h : nullptr;
+            const ggml_tensor * l = res_src ? res_src->t_logits : nullptr;
+            fprintf(stderr, "bridge_prepare: res_src %p tok %p h %p (h %s %lldx%lld contig %d) logits %p (%lldx%lld), buf %p\n",
+                    (const void *) res_src, res_src ? (const void *) res_src->t_bridge_tok : nullptr, (const void *) t,
+                    t ? ggml_type_name(t->type) : "-", t ? (long long) t->ne[0] : 0LL, t ? (long long) t->ne[1] : 0LL, t ? (int) ggml_is_contiguous(t) : -1,
+                    (const void *) l, l ? (long long) l->ne[0] : 0LL, l ? (long long) l->ne[1] : 0LL, (const void *) bridge_buf.get());
+        }
+    }
+    if (res_src == nullptr || res_src->t_bridge_tok == nullptr || res_src->t_bridge_h == nullptr) {
+        return false;
+    }
+    ggml_tensor * s_tok = res_src->t_bridge_tok;
+    ggml_tensor * s_h   = res_src->t_bridge_h;
+    const int64_t n = n_rows;
+    if (n <= 0 || n > 4 || dst_row < 0 || n > s_tok->ne[0] || n > s_h->ne[1] || s_h->type != GGML_TYPE_F32) {
+        return false;
+    }
+    ggml_backend_t b_src = src->bridge_backend_of(s_tok);
+    if (b_src == nullptr || src->bridge_backend_of(s_h) != b_src) {
+        return false;
+    }
+
+    // the buffer the rows go to: on the device of the source rows, 4 rows
+    if (!bridge_buf) {
+        ggml_backend_buffer_t sb = s_h->view_src ? s_h->view_src->buffer : s_h->buffer;
+        ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+        bridge_ctx.reset(ggml_init(ip));
+        bridge_tok_buf = ggml_new_tensor_1d(bridge_ctx.get(), GGML_TYPE_I32, 4);
+        bridge_h_buf   = ggml_new_tensor_2d(bridge_ctx.get(), GGML_TYPE_F32, s_h->ne[0], 4);
+        ggml_set_name(bridge_tok_buf, "bridge_tok_buf");
+        ggml_set_name(bridge_h_buf,   "bridge_h_buf");
+        bridge_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(bridge_ctx.get(), ggml_backend_buffer_get_type(sb)));
+        if (!bridge_buf) {
+            LLAMA_LOG_WARN("%s: cannot allocate the bridge buffer\n", __func__);
+            bridge_ctx.reset();
+            bridge_tok_buf = bridge_h_buf = nullptr;
+            return false;
+        }
+        ggml_backend_buffer_clear(bridge_buf.get(), 0);
+    }
+    if (bridge_h_buf->ne[0] != s_h->ne[0]) {
+        return false;
+    }
+    ggml_backend_t b_dst = bridge_backend_of(bridge_tok_buf);
+    if (b_dst == nullptr) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("%s: the bridge buffer is not on a device of this context, the draft decode is not bridged\n", __func__);
+        }
+        return false;
+    }
+
+    ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * tmp = ggml_init(ip);
+    if (tmp == nullptr) {
+        return false;
+    }
+    ggml_tensor * vs_tok = ggml_view_1d(tmp, s_tok, n, 0);
+    ggml_tensor * vd_tok = ggml_view_1d(tmp, bridge_tok_buf, n, 0);
+    ggml_tensor * vs_h   = ggml_view_2d(tmp, s_h, s_h->ne[0], n, s_h->nb[1], 0);
+    ggml_tensor * vd_h   = ggml_view_2d(tmp, bridge_h_buf, bridge_h_buf->ne[0], n, bridge_h_buf->nb[1], 0);
+    bool ok = true;
+    for (ggml_tensor * v : { vs_tok, vd_tok, vs_h, vd_h }) {
+        ok = ok && ggml_backend_view_init(v) == GGML_STATUS_SUCCESS;
+    }
+    if (ok) {
+        // each copy runs on the source stream after its graph, the stream of this context waits for it
+        ggml_backend_tensor_copy_async(b_src, b_dst, vs_tok, vd_tok);
+        ggml_backend_tensor_copy_async(b_src, b_dst, vs_h, vd_h);
+
+        cparams.bridge_rows = n_rows;
+        cparams.bridge_row0 = dst_row;
+        cparams.bridge_tok  = bridge_tok_buf;
+        cparams.bridge_h    = bridge_h_buf;
+    }
+    ggml_free(tmp);
+    return ok;
+}
+
+int32_t llama_context::bridge_tokens(llama_token * out, int32_t n_max) {
+    const llm_graph_result * res = gf_res_prev_active;
+    if (res == nullptr || res->t_bridge_tok == nullptr) {
+        return 0;
+    }
+    synchronize();
+    const int32_t n = std::min<int32_t>(n_max, (int32_t) res->t_bridge_tok->ne[0]);
+    ggml_backend_tensor_get(res->t_bridge_tok, out, 0, (size_t) n * sizeof(int32_t));
+    return n;
+}
+
+void llama_set_post_launch_cb(llama_context * ctx, llama_post_launch_fn fn, void * user_data) {
+    ctx->bridge_post_launch    = fn;
+    ctx->bridge_post_launch_ud = user_data;
+}
+
+void llama_set_bridge_src(llama_context * ctx, bool value) {
+    ctx->bridge_src = value;
+}
+
+void llama_bridge_next(llama_context * ctx_dst, llama_context * ctx_src, int32_t dst_row, int32_t n_rows) {
+    ctx_dst->bridge_last_ok = ctx_dst->bridge_prepare(ctx_src, dst_row, n_rows);
+}
+
+bool llama_bridge_ok(llama_context * ctx_dst) {
+    // a decode that failed before its graph leaves the one-shot bridge armed
+    ctx_dst->clear_bridge();
+    return ctx_dst->bridge_last_ok;
+}
+
+int32_t llama_get_bridge_tokens(llama_context * ctx, llama_token * out, int32_t n_max) {
+    return ctx->bridge_tokens(out, n_max);
 }

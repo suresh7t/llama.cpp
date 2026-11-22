@@ -4,7 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
-#include "../src/llama-ext.h"
+#include "../src/llama-ext.h" // staging API: the MoE provider of a model, the MTP bridge
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -2023,6 +2023,75 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+    // Fused rounds (one sequence, one draft token, LLAMA_MTP_FUSED=0 turns them off).
+    // The draft decode for the NEXT round is launched from inside the target decode, right after the target's
+    // graph: batch [id_last@p, s0@p+1, s1@p+2], where s0, s1 (greedy tokens of the window) and their h rows are
+    // copied on the device from the target's graph (llama_bridge_next). Its GPU work queues behind the target and
+    // shares the target's one sync, so the catch-up decode and the separate draft decode go away.
+    // After the verify the draft is read from row 1 (rejected) or row 2 (accepted). The tokens the verify sampled
+    // are checked against the bridged ones; any mismatch falls back to the regular path.
+    bool        fused       = false;
+    bool        f_armed     = false;   // draft() expects the next target window [f_id_last@f_pos0, f_draft@f_pos0+1]
+    bool        f_launched  = false;   // the hook launched the draft decode for that window
+    bool        f_have      = false;   // process() read the bridged tokens of that launch
+    bool        f_ready     = false;   // accept() picked the row for the next draft()
+    llama_pos   f_pos0      = 0;
+    llama_token f_id_last   = LLAMA_TOKEN_NULL;
+    llama_token f_draft     = LLAMA_TOKEN_NULL;
+    llama_token f_tok[2]    = { LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL };
+    int32_t     f_row       = 0;
+    llama_pos   f_exp_pos0  = 0;
+    llama_token f_exp_id    = LLAMA_TOKEN_NULL;
+    int32_t     f_idx[3]    = { 0, 1, 2 };
+    common_batch f_batch;
+    size_t      n_f_rounds = 0, n_f_unbridged = 0, n_f_mismatch = 0;
+    int64_t     t_f_hook_us = 0, t_f_draft_us = 0, t_f_process_us = 0;
+    size_t      n_f_process = 0, n_f_draft = 0;
+
+    static void on_target_launched_cb(void * ud, int32_t n_tokens, llama_pos pos0, llama_seq_id seq_id) {
+        static_cast<common_speculative_impl_draft_mtp *>(ud)->on_target_launched(n_tokens, pos0, seq_id);
+    }
+
+    void on_target_launched(int32_t n_tokens, llama_pos pos0, llama_seq_id seq_id) {
+        if (!f_armed) {
+            return;
+        }
+        f_armed = false;
+        if (n_tokens != 2 || seq_id != 0 || pos0 != f_pos0) {
+            return;
+        }
+        auto * ctx_tgt = this->params.ctx_tgt;
+        auto * ctx_dft = this->params.ctx_dft;
+
+        f_batch.clear();
+        for (int t = 0; t < 3; ++t) {
+            // rows 1 and 2 are placeholders, the bridge overwrites their token ids and h rows on the device
+            f_idx[t] = f_batch.add(f_id_last, pos0 + t, 0, t > 0);
+            f_batch.set_embd_state(f_idx[t], { pending_h[0].data(), 1, (size_t) n_embd });
+        }
+        llama_bridge_next(ctx_dft, ctx_tgt, 1, 2);
+        if (getenv("LLAMA_BRIDGE_DEBUG")) {
+            fprintf(stderr, "fused hook: batch %d tokens at %d, dft n_batch %u n_ubatch %u\n", f_batch.size(), (int) pos0,
+                    llama_n_batch(ctx_dft), llama_n_ubatch(ctx_dft));
+        }
+        const int64_t t0 = ggml_time_us();
+        const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, f_batch.get());
+        t_f_hook_us += ggml_time_us() - t0;
+        if (rc != 0 || !llama_bridge_ok(ctx_dft)) {
+            if (rc != 0) {
+                llama_bridge_ok(ctx_dft);
+                static int n_err = 0;
+                if (n_err++ < 3) {
+                    fprintf(stderr, "MTP fused: the draft decode returned %d\n", rc);
+                }
+            } else {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, pos0, -1);
+            }
+            n_f_unbridged++;
+            return;
+        }
+        f_launched = true;
+    }
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -2111,9 +2180,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+        {
+            const char * env = getenv("LLAMA_MTP_FUSED");
+            const bool want = env == nullptr || atoi(env) != 0;
+            fused = want && n_seq == 1 && !is_mem_shared && !chain_heads && n_mtp_layers == 1 && this->params.n_max == 1;
+            if (fused) {
+                f_batch = common_batch(ctx_dft);
+                llama_set_bridge_src(ctx_tgt, true);
+                llama_set_post_launch_cb(ctx_tgt, &on_target_launched_cb, this);
+                fprintf(stderr, "MTP: fused rounds (the draft decode is launched inside the target decode)\n");
+            } else if (want) {
+                fprintf(stderr, "MTP: fused rounds need 1 sequence and 1 draft token (n_seq=%u, n_max=%d), not used\n", n_seq, this->params.n_max);
+            }
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        fprintf(stderr, "MTP host time: process %.2f ms x %zu, draft %.2f ms x %zu, fused hook %.2f ms per call\n",
+                n_f_process ? t_f_process_us / 1000.0 / n_f_process : 0.0, n_f_process,
+                n_f_draft ? t_f_draft_us / 1000.0 / n_f_draft : 0.0, n_f_draft,
+                n_f_rounds ? t_f_hook_us / 1000.0 / n_f_rounds : 0.0);
+        if (fused) {
+            llama_set_post_launch_cb(this->params.ctx_tgt, nullptr, nullptr);
+            llama_set_bridge_src(this->params.ctx_tgt, false);
+            fprintf(stderr, "MTP fused: %zu rounds, %zu not bridged, %zu fell back on a token mismatch\n", n_f_rounds, n_f_unbridged, n_f_mismatch);
+        }
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2135,6 +2226,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
 
+        f_armed = f_launched = f_have = f_ready = false;
+
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
             return;
@@ -2153,6 +2246,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool process(const common_batch & batch_in) override {
+        const int64_t t_p0 = ggml_time_us();
+        const bool r = process_impl(batch_in);
+        t_f_process_us += ggml_time_us() - t_p0;
+        n_f_process++;
+        return r;
+    }
+
+    bool process_impl(const common_batch & batch_in) {
         if (batch_in.size() <= 0) {
             return true;
         }
@@ -2183,8 +2284,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        // fused round: the draft decode of this window already ran (inside the target decode), no catch-up
+        bool skip_catchup = false;
+        if (f_launched) {
+            f_launched = false;
+            const bool same = n_tokens == 2 &&
+                batch_in.tokens[0].seq_id == 0 && batch_in.tokens[1].seq_id == 0 &&
+                batch_in.tokens[0].pos[0] == f_pos0 && batch_in.tokens[1].pos[0] == f_pos0 + 1 &&
+                batch_in.tokens[0].id == f_id_last && batch_in.tokens[1].id == f_draft;
+            if (same && llama_get_bridge_tokens(ctx_tgt, f_tok, 2) == 2) {
+                f_have       = true;
+                skip_catchup = true;
+            } else {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, f_pos0, -1);
+                n_f_unbridged++;
+            }
+        }
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
-        if (!is_mem_shared) {
+        if (!is_mem_shared && !skip_catchup) {
             batch.clear();
 
             // pair each token with the tgt embedding shifted right by one position, and
@@ -2299,7 +2417,82 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // the draft of a fused round: read from the draft decode that ran inside the last target decode
+    bool draft_fused(common_speculative_draft_params & dp) {
+        auto * ctx_dft = params.ctx_dft;
+        auto * smpl    = smpls[0].get();
+
+        if (!params.probabilistic) {
+            dp.result_q = nullptr;
+        }
+        if (dp.result_q) {
+            spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), 0, dp.temp, dp.seed);
+        } else {
+            common_sampler_reset(smpl);
+        }
+
+        const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, f_row, true);
+        const auto * cur_p = common_sampler_get_candidates(smpl, true);
+        if (cur_p->size == 0) {
+            return false;
+        }
+        const llama_token id = dp.result_q ? id_sampled : cur_p->data[0].id;
+        if (cur_p->data[0].p >= params.p_min) {
+            common_sampler_accept(smpl, id, true);
+            dp.result->push_back(id);
+            if (dp.result_q) {
+                dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+            }
+        }
+        if (dp.result->size() < (size_t) params.n_min) {
+            dp.result->clear();
+        }
+        return true;
+    }
+
+    void arm_fused(const common_speculative_draft_params & dp) {
+        if (dp.result->size() != 1) {
+            return;
+        }
+        f_armed   = true;
+        f_pos0    = dp.pos0;
+        f_id_last = dp.id_last;
+        f_draft   = (*dp.result)[0];
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
+        const int64_t t_d0 = ggml_time_us();
+        draft_impl(dparams);
+        t_f_draft_us += ggml_time_us() - t_d0;
+        n_f_draft++;
+    }
+
+    void draft_impl(common_speculative_draft_params_vec & dparams) {
+        if (fused) {
+            auto & dp = dparams[0];
+            const bool ready = f_ready;
+            f_ready = false;
+            f_armed = false;
+            if (ready && dp.drafting) {
+                if (dp.pos0 == f_exp_pos0 && dp.id_last == f_exp_id && draft_fused(dp)) {
+                    n_f_rounds++;
+                    arm_fused(dp);
+                    return;
+                }
+                // the verify sampled another token than the bridged one: the draft memory is right up to
+                // pos0 - 1 (the server removed the rest), the regular path decodes id_last@pos0
+                n_f_mismatch++;
+            }
+            draft_regular(dparams);
+            if (dp.drafting) {
+                arm_fused(dp);
+            }
+            return;
+        }
+        draft_regular(dparams);
+    }
+
+    void draft_regular(common_speculative_draft_params_vec & dparams) {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -2481,10 +2674,51 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
             }
-            return;
+        } else {
+            const size_t row_bytes = (size_t) n_embd * sizeof(float);
+            std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
         }
-        const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+
+        accept_fused(seq_id, n_accepted);
+    }
+
+    // fused rounds: pick the row of the draft decode that ran inside the target decode
+    void accept_fused(llama_seq_id seq_id, uint16_t n_accepted) {
+        if (f_have && seq_id == 0) {
+            f_have = false;
+            if (n_accepted == 0) {
+                // rejected: row 1 is (s0@p+1, h_p), the verify's token must be s0 (checked in draft())
+                f_row      = f_idx[1];
+                f_exp_id   = f_tok[0];
+                f_exp_pos0 = f_pos0 + 1;
+                f_ready    = true;
+            } else if (f_tok[0] == f_draft) {
+                // accepted: row 2 is (s1@p+2, h_{p+1})
+                f_row      = f_idx[2];
+                f_exp_id   = f_tok[1];
+                f_exp_pos0 = f_pos0 + 2;
+                f_ready    = true;
+            } else {
+                // the verify accepted the draft but the greedy token differs (not a greedy sampler):
+                // the draft memory holds s0 at p+1, put the accepted draft token there
+                n_f_mismatch++;
+                auto * ctx_dft = this->params.ctx_dft;
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, f_pos0 + 1, -1);
+                // h_p: the first verify row (on the device with the target's device rows)
+                std::vector<float> h_p((size_t) n_embd);
+                if (dev_rows) {
+                    llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[0], 1, h_p.data());
+                } else {
+                    std::memcpy(h_p.data(), verify_h[0].data(), h_p.size() * sizeof(float));
+                }
+                f_batch.clear();
+                const int32_t idx = f_batch.add(f_draft, f_pos0 + 1, 0, false);
+                f_batch.set_embd_state(idx, { h_p.data(), 1, (size_t) n_embd });
+                if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, f_batch.get()) != 0) {
+                    SPC_ERR("%s", "MTP fused: the repair decode failed\n");
+                }
+            }
+        }
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
@@ -3247,6 +3481,17 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.cache_type_v  = params_spec.cache_type_v;
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
+
+    // fused MTP rounds (one sequence, one draft token) decode [id_last, s0, s1] with outputs on the last two rows
+    {
+        const char * env = getenv("LLAMA_MTP_FUSED");
+        const bool mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        if (mtp && params.n_parallel == 1 && params_spec.n_max == 1 && (env == nullptr || atoi(env) != 0)) {
+            result.n_outputs_max         = 2;
+            result.n_outputs_max_per_seq = 2;
+        }
+    }
 
     if (params_spec.n_ubatch > 0) {
         result.n_ubatch = params_spec.n_ubatch;

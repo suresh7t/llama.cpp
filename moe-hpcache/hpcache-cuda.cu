@@ -1,6 +1,7 @@
 #include "hpcache-cuda.h"
 
 #include <cuda_runtime.h>
+#include <cuda.h>
 
 #include <algorithm>
 #include <atomic>
@@ -559,6 +560,30 @@ static __device__ __forceinline__ void copy_u4(uint4 * dst, const uint4 * src, s
     }
 }
 
+// the same, every load stored twice: the staging slot and, for an admitted expert, a pool slot
+template <int U>
+static __device__ __forceinline__ void copy_u4_2(uint4 * dst, uint4 * dst2, const uint4 * src, size_t begin, size_t end, size_t tid,
+        size_t stride) {
+    size_t i = begin + tid;
+    for (; i + size_t(U - 1) * stride < end; i += size_t(U) * stride) {
+        uint4 v[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            v[u] = src[i + size_t(u) * stride];
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            dst[i + size_t(u) * stride]  = v[u];
+            dst2[i + size_t(u) * stride] = v[u];
+        }
+    }
+    for (; i < end; i += stride) {
+        const uint4 v = src[i];
+        dst[i]  = v;
+        dst2[i] = v;
+    }
+}
+
 // one piece of a swap copy, at most swap_chunk_n16 uint4
 struct hpcache_swap_chunk {
     const uint4 * src;
@@ -707,6 +732,69 @@ static __global__ void remap_weights_kernel(const int32_t * ids, const float * w
     }
 }
 
+// The union layout of a window, see hpcache_cuda_window_union. n_tok * k <= 256 pairs, one thread each: the global loads (ids,
+// table, weights) are one parallel round, the dedup runs on thread 0 from shared memory, the outputs are written in parallel.
+static __global__ void window_union_kernel(const int32_t * ids, int ids_stride, const float * w, int w_stride, int n_tok, int k,
+        const int32_t * table, int n_expert, int n_u, int32_t * out_ids, float * out_w) {
+    __shared__ int32_t slot_of_pair[256];   // pool slot of pair (t, i), -1 when none
+    __shared__ float   w_of_pair[256];
+    __shared__ int32_t u_slot[256];
+    __shared__ int     nu;
+    const int n_pairs = n_tok * k;
+    for (int p = threadIdx.x; p < n_pairs; p += blockDim.x) {
+        const int t = p / k;
+        const int i = p - t * k;
+        const int32_t e = ids[t * ids_stride + i];
+        slot_of_pair[p] = (e >= 0 && e < n_expert) ? table[e] : -1;
+        w_of_pair[p]    = w[t * w_stride + i];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int n = 0;
+        for (int p = 0; p < n_pairs; ++p) {
+            const int32_t s = slot_of_pair[p];
+            if (s < 0) {
+                continue;
+            }
+            int u = 0;
+            while (u < n && u_slot[u] != s) {
+                ++u;
+            }
+            if (u == n && n < n_u) {
+                u_slot[n++] = s;
+            }
+        }
+        nu = n;
+    }
+    __syncthreads();
+    for (int q = threadIdx.x; q < n_tok * n_u; q += blockDim.x) {
+        const int t = q / n_u;
+        const int u = q - t * n_u;
+        int32_t id = -1;
+        float   wt = 0.0f;
+        if (u < nu) {
+            for (int i = 0; i < k; ++i) {
+                if (slot_of_pair[t * k + i] == u_slot[u]) {
+                    id = u_slot[u];
+                    wt = w_of_pair[t * k + i];
+                    break;
+                }
+            }
+        }
+        if (out_ids != nullptr) {
+            out_ids[q] = id;
+        }
+        if (out_w != nullptr) {
+            out_w[q] = wt;
+        }
+    }
+}
+
+void hpcache_cuda_window_union(void * stream, const int32_t * ids, int ids_stride, const float * w, int w_stride, int n_tok, int k,
+        const int32_t * table, int n_expert, int n_u, int32_t * out_ids, float * out_w) {
+    window_union_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, ids_stride, w, w_stride, n_tok, k, table, n_expert, n_u, out_ids, out_w);
+}
+
 void hpcache_cuda_remap_ids(void * stream, const int32_t * ids, const int32_t * table, int k, int32_t miss, int32_t * out) {
     remap_ids_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, table, k, miss, out);
 }
@@ -748,6 +836,7 @@ static __global__ void pcie_select_kernel(const int32_t * ids, const float * w, 
     }
     const int frac256 = gtab != nullptr ? 0 : *frac_ptr;
     int miss[32];
+    bool hot[32];
     int n = 0;
     int hits = 0;
     int on_second = 0;
@@ -757,7 +846,8 @@ static __global__ void pcie_select_kernel(const int32_t * ids, const float * w, 
             continue;
         }
         const int32_t t = table == nullptr ? -1 : table[e];
-        if (t == -1) {
+        if (t == -1 || t == hpcache_slot_hot) {
+            hot[n] = t == hpcache_slot_hot;
             miss[n++] = i;
         } else if (t == -2) {
             on_second = 1;
@@ -772,11 +862,11 @@ static __global__ void pcie_select_kernel(const int32_t * ids, const float * w, 
     if (g > n) {
         g = n;
     }
-    const int pad_i = g > 0 ? miss[n - g] : 0;
-    const int32_t pad = k > 0 ? ids[pad_i] : 0;
+    int pos[32];
+    hpcache_pcie_pick(miss, hot, n, g, pos);
     for (int j = 0; j < m; ++j) {
         if (j < g) {
-            const int i = miss[n - g + j];
+            const int i = pos[j];
             if (out_ids != nullptr) {
                 out_ids[j] = j;
             }
@@ -818,6 +908,135 @@ int8_t * hpcache_cuda_upload(int device, const void * host, size_t bytes) {
     return static_cast<int8_t *>(dev);
 }
 
+static CUmemAllocationProp vmm_prop(int device) {
+    CUmemAllocationProp prop = {};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = device;
+    return prop;
+}
+
+bool hpcache_vmm_reserve(hpcache_vmm & v, int device, size_t max_bytes) {
+    v = hpcache_vmm();
+    CUdevice dev;
+    int vmm_ok = 0;
+    if (cuDeviceGet(&dev, device) != CUDA_SUCCESS ||
+            cuDeviceGetAttribute(&vmm_ok, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev) != CUDA_SUCCESS || !vmm_ok) {
+        return false;
+    }
+    const CUmemAllocationProp prop = vmm_prop(device);
+    size_t gran = 0;
+    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || gran == 0) {
+        return false;
+    }
+    const size_t bytes = (max_bytes + gran - 1) / gran * gran;
+    CUdeviceptr base = 0;
+    if (cuMemAddressReserve(&base, bytes, 0, 0, 0) != CUDA_SUCCESS) {
+        return false;
+    }
+    v.base     = (uint64_t) base;
+    v.reserved = bytes;
+    v.gran     = gran;
+    v.device   = device;
+    return true;
+}
+
+bool hpcache_vmm_map(hpcache_vmm & v, size_t bytes) {
+    if (v.base == 0) {
+        return false;
+    }
+    if (bytes <= v.mapped) {
+        return true;
+    }
+    const size_t want = std::min((bytes + v.gran - 1) / v.gran * v.gran, v.reserved);
+    if (want <= v.mapped || v.n_handles >= 64) {
+        return false;
+    }
+    const size_t add = want - v.mapped;
+    const CUmemAllocationProp prop = vmm_prop(v.device);
+    CUmemGenericAllocationHandle h = 0;
+    if (cuMemCreate(&h, add, &prop, 0) != CUDA_SUCCESS) {
+        return false;
+    }
+    const CUdeviceptr at = (CUdeviceptr) (v.base + v.mapped);
+    if (cuMemMap(at, add, 0, h, 0) != CUDA_SUCCESS) {
+        cuMemRelease(h);
+        return false;
+    }
+    CUmemAccessDesc access = {};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id   = v.device;
+    access.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (cuMemSetAccess(at, add, &access, 1) != CUDA_SUCCESS) {
+        cuMemUnmap(at, add);
+        cuMemRelease(h);
+        return false;
+    }
+    v.handles[v.n_handles] = (uint64_t) h;
+    v.sizes[v.n_handles]   = add;
+    ++v.n_handles;
+    v.mapped = want;
+    return true;
+}
+
+void hpcache_vmm_free(hpcache_vmm & v) {
+    if (v.base == 0) {
+        return;
+    }
+    size_t off = 0;
+    for (int i = 0; i < v.n_handles; ++i) {
+        cuMemUnmap((CUdeviceptr) (v.base + off), v.sizes[i]);
+        cuMemRelease((CUmemGenericAllocationHandle) v.handles[i]);
+        off += v.sizes[i];
+    }
+    cuMemAddressFree((CUdeviceptr) v.base, v.reserved);
+    v = hpcache_vmm();
+}
+
+bool hpcache_cuda_device_luid(int device, unsigned char luid[8]) {
+    cudaDeviceProp p;
+    if (cudaGetDeviceProperties(&p, device) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+#ifdef _WIN32
+    memcpy(luid, p.luid, 8);
+    return p.luidDeviceNodeMask != 0;
+#else
+    (void) luid;
+    return false;
+#endif
+}
+
+bool hpcache_cuda_mapped_alloc(int device, size_t bytes, void ** host, void ** dev) {
+    int prev = 0;
+    cudaGetDevice(&prev);
+    void * h = nullptr;
+    void * d = nullptr;
+    bool ok = cudaSetDevice(device) == cudaSuccess;
+    ok = ok && cudaHostAlloc(&h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
+    ok = ok && cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess;
+    if (!ok) {
+        cudaGetLastError();
+        if (h != nullptr) {
+            cudaFreeHost(h);
+        }
+        h = d = nullptr;
+    } else {
+        memset(h, 0, bytes);
+    }
+    cudaSetDevice(prev);
+    *host = h;
+    *dev  = d;
+    return ok;
+}
+
+void hpcache_cuda_mapped_free(void * host) {
+    if (host != nullptr) {
+        cudaFreeHost(host);
+    }
+}
+
 void * hpcache_cuda_host_device_ptr(const void * ptr) {
     void * dev = nullptr;
     const cudaError_t e = cudaHostGetDevicePointer(&dev, const_cast<void *>(ptr), 0);
@@ -836,6 +1055,52 @@ static unsigned stage_z() {
     return z;
 }
 
+// The copy of the stage kernels: block (j, t, z) copies its part of tensor t of selected expert j into staging slot j. With
+// admission on (a.pool, a.admit_slot[j] >= 0) the blocks of j < hpcache_admit_max also store into that pool slot, and block
+// (j, 0, 0) records which expert it wrote (-1 for none) in a.admitted[j]. Called by every thread of the block.
+template <class Sel>
+static __device__ void stage_copy(const hpcache_stage_args & a, const Sel * sel, int g, bool zero_unused) {
+    const int j = blockIdx.x;
+    const int t = blockIdx.y;
+    __shared__ int adm_s;
+    if (threadIdx.x == 0) {
+        // one read of the mapped slot per block, over PCIe
+        adm_s = (j < hpcache_admit_max && a.admit_slot != nullptr && a.pool[0] != nullptr) ? a.admit_slot[j] : -1;
+        if (j < hpcache_admit_max && t == 0 && blockIdx.z == 0 && a.admitted != nullptr) {
+            a.admitted[j] = (adm_s >= 0 && j < g) ? (int32_t) sel[j] : -1;
+        }
+    }
+    __syncthreads();
+    const int adm = adm_s;
+    if (t >= a.n_tensors) {
+        return;
+    }
+    const size_t n16 = a.bytes[t] / 16;
+    // an unused slot is zeroed: it holds the bytes of another layer's tensor type, which can decode to NaN. Not needed when
+    // the select op writes id -1 for it (zero_unused false), then the matvec skips the column and never reads the slot
+    const bool fill = j < g;
+    if (!fill && !zero_unused) {
+        return;
+    }
+    const uint4 * src = fill ? reinterpret_cast<const uint4 *>(static_cast<const char *>(a.src[t]) + size_t(sel[j]) * a.bytes[t]) : nullptr;
+    uint4 * dst  = reinterpret_cast<uint4 *>(static_cast<char *>(a.dst[t]) + size_t(j) * a.bytes[t]);
+    uint4 * dst2 = (fill && adm >= 0 && a.pool[t] != nullptr) ?
+        reinterpret_cast<uint4 *>(static_cast<char *>(a.pool[t]) + size_t(adm) * a.bytes[t]) : nullptr;
+    const size_t chunk = 1024;   // uint4 per block-z step: 16 KiB
+    for (size_t base = size_t(blockIdx.z) * chunk; base < n16; base += size_t(gridDim.z) * chunk) {
+        const size_t end = base + chunk < n16 ? base + chunk : n16;
+        if (dst2 != nullptr) {
+            copy_u4_2<4>(dst, dst2, src, base, end, threadIdx.x, blockDim.x);
+        } else if (fill) {
+            copy_u4<4>(dst, src, base, end, threadIdx.x, blockDim.x);
+        } else {
+            for (size_t i = base + threadIdx.x; i < end; i += blockDim.x) {
+                dst[i] = make_uint4(0, 0, 0, 0);
+            }
+        }
+    }
+}
+
 // one block per (selected expert, tensor, 16 KiB chunk); every block repeats the selection, which is 32 loop steps
 static __global__ void pcie_stage_kernel(const int32_t * ids, const int32_t * table, int k, int n_expert, int m,
         const volatile int32_t * frac_ptr, const volatile int8_t * gtab, hpcache_stage_args a, bool zero_unused) {
@@ -844,6 +1109,7 @@ static __global__ void pcie_stage_kernel(const int32_t * ids, const int32_t * ta
     if (threadIdx.x == 0) {
         const int frac256 = gtab != nullptr ? 0 : *frac_ptr;
         int miss[32];
+        bool hot[32];
         int n = 0;
         int hits = 0;
         int on_second = 0;
@@ -853,7 +1119,8 @@ static __global__ void pcie_stage_kernel(const int32_t * ids, const int32_t * ta
                 continue;
             }
             const int32_t t = table == nullptr ? -1 : table[e];
-            if (t == -1) {
+            if (t == -1 || t == hpcache_slot_hot) {
+                hot[n] = t == hpcache_slot_hot;
                 miss[n++] = i;
             } else if (t == -2) {
                 on_second = 1;
@@ -869,37 +1136,14 @@ static __global__ void pcie_stage_kernel(const int32_t * ids, const int32_t * ta
             gg = n;
         }
         g = gg;
+        int pos[32];
+        hpcache_pcie_pick(miss, hot, n, gg, pos);
         for (int j = 0; j < gg; ++j) {
-            sel[j] = ids[miss[n - gg + j]];
+            sel[j] = ids[pos[j]];
         }
     }
     __syncthreads();
-
-    const int j = blockIdx.x;
-    const int t = blockIdx.y;
-    if (t >= a.n_tensors) {
-        return;
-    }
-    const size_t n16 = a.bytes[t] / 16;
-    // an unused slot is zeroed: it holds the bytes of another layer's tensor type, which can decode to NaN. Not needed when
-    // the select op writes id -1 for it (zero_unused false), then the matvec skips the column and never reads the slot
-    const bool fill = j < g;
-    if (!fill && !zero_unused) {
-        return;
-    }
-    const uint4 * src = fill ? reinterpret_cast<const uint4 *>(static_cast<const char *>(a.src[t]) + size_t(sel[j]) * a.bytes[t]) : nullptr;
-    uint4 * dst = reinterpret_cast<uint4 *>(static_cast<char *>(a.dst[t]) + size_t(j) * a.bytes[t]);
-    const size_t chunk = 1024;   // uint4 per block-z step: 16 KiB
-    for (size_t base = size_t(blockIdx.z) * chunk; base < n16; base += size_t(gridDim.z) * chunk) {
-        const size_t end = base + chunk < n16 ? base + chunk : n16;
-        if (fill) {
-            copy_u4<4>(dst, src, base, end, threadIdx.x, blockDim.x);
-        } else {
-            for (size_t i = base + threadIdx.x; i < end; i += blockDim.x) {
-                dst[i] = make_uint4(0, 0, 0, 0);
-            }
-        }
-    }
+    stage_copy(a, sel, g, zero_unused);
 }
 
 // the side stream of the fetch and its two events, made on the first call, which is before any graph is captured
@@ -930,6 +1174,10 @@ struct hpcache_dev_hit {
     const int32_t * table;
     __device__ bool operator()(int e) const { return table != nullptr && table[e] >= 0; }
 };
+struct hpcache_dev_hot {
+    const int32_t * table;
+    __device__ bool operator()(int e) const { return table != nullptr && table[e] == hpcache_slot_hot; }
+};
 
 // the stage kernel of a window: the selection is made by every block, block 0 also writes the table of the staged experts
 static __global__ void pcie_stage_window_kernel(const int32_t * ids, int stride, int n_tok, const int32_t * table, int k,
@@ -937,7 +1185,8 @@ static __global__ void pcie_stage_window_kernel(const int32_t * ids, int stride,
     __shared__ int32_t sel[32];
     __shared__ int g;
     if (threadIdx.x == 0) {
-        g = hpcache_window_select(ids, stride, n_tok, k, n_expert, hpcache_dev_hit{ table }, cap < 32 ? cap : 32, mdl, sel);
+        g = hpcache_window_select(ids, stride, n_tok, k, n_expert, hpcache_dev_hit{ table }, hpcache_dev_hot{ table }, cap < 32 ? cap : 32,
+                mdl, sel);
     }
     __syncthreads();
     if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
@@ -949,30 +1198,7 @@ static __global__ void pcie_stage_window_kernel(const int32_t * ids, int stride,
             stage_table[sel[threadIdx.x]] = threadIdx.x;
         }
     }
-
-    const int j = blockIdx.x;
-    const int t = blockIdx.y;
-    if (t >= a.n_tensors) {
-        return;
-    }
-    const size_t n16 = a.bytes[t] / 16;
-    const bool fill = j < g;
-    if (!fill && !zero_unused) {
-        return;   // an unused slot that no op reads (miss id -1)
-    }
-    const uint4 * src = fill ? reinterpret_cast<const uint4 *>(static_cast<const char *>(a.src[t]) + size_t(sel[j]) * a.bytes[t]) : nullptr;
-    uint4 * dst = reinterpret_cast<uint4 *>(static_cast<char *>(a.dst[t]) + size_t(j) * a.bytes[t]);
-    const size_t chunk = 1024;
-    for (size_t base = size_t(blockIdx.z) * chunk; base < n16; base += size_t(gridDim.z) * chunk) {
-        const size_t end = base + chunk < n16 ? base + chunk : n16;
-        if (fill) {
-            copy_u4<4>(dst, src, base, end, threadIdx.x, blockDim.x);
-        } else {
-            for (size_t i = base + threadIdx.x; i < end; i += blockDim.x) {
-                dst[i] = make_uint4(0, 0, 0, 0);
-            }
-        }
-    }
+    stage_copy(a, sel, g, zero_unused);
 }
 
 void hpcache_cuda_pcie_stage_window(void * stream, const int32_t * ids, int stride, int n_tok, const int32_t * table, int k,

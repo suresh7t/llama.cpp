@@ -22,6 +22,13 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
 
+    // MTP bridge, one ubatch: rows [bridge_row0, bridge_row0 + bridge_rows) take their token ids and h rows
+    // from these device tensors instead of the inputs (see llama_bridge_next)
+    int32_t              bridge_rows = 0;
+    int32_t              bridge_row0 = 0;
+    struct ggml_tensor * bridge_tok  = nullptr;
+    struct ggml_tensor * bridge_h    = nullptr;
+
     float rope_freq_base;
     float rope_freq_scale;
 

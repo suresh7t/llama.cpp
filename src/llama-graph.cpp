@@ -1637,6 +1637,11 @@ void llm_graph_result::reset() {
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
 
+    t_bridge_tok    = nullptr;
+    t_bridge_h      = nullptr;
+    t_bridge_in_tok = nullptr;
+    t_bridge_in_h   = nullptr;
+
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
@@ -2627,7 +2632,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the stock path stays for anything that the provider interface does not carry
     // the ubatch size matters, the last layer can have fewer rows left in a larger ubatch
     if (moe_provider != nullptr && moe_provider->build_moe_layer != nullptr && ubatch.n_tokens == n_tokens &&
-            !weight_before_ffn && !cparams.warmup &&
+            !weight_before_ffn &&
             !up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b &&
             (loras == nullptr || loras->empty())) {
         const llama_moe_layer_request req = {

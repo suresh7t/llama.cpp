@@ -58,6 +58,8 @@ target_compile_features(${TARGET} PUBLIC cxx_std_17)
 if (HPCACHE_WITH_CUDA)
     # the shared runtime, like ggml-cuda: one runtime instance and one context per process
     target_link_libraries(${TARGET} PUBLIC CUDA::cudart)
+    # the driver API for the virtual memory of the expert pool (cuMemAddressReserve, cuMemCreate, cuMemMap), as ggml-cuda's pool
+    target_link_libraries(${TARGET} PRIVATE CUDA::cuda_driver)
     target_compile_definitions(${TARGET} PRIVATE HPCACHE_CUDA)
     # benchmark event log, see hpcache-metrics.h; off unless asked for, the stamps and the logger are not compiled
     option(HPCACHE_EVENT_LOG "moe-hpcache: build the event log for benchmarks" OFF)

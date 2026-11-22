@@ -111,12 +111,19 @@ struct hpcache_draft_head::impl {
             say(GGML_LOG_LEVEL_WARN, "draft vocabulary: output.weight is not a plain 2D tensor, the full head is used");
             return;
         }
-        // the head must sit on the card of the graph: a CUDA buffer that is not pinned host memory
+        // the subset head sits on the card of the graph. output.weight itself may stay in host memory (-otd "output\.weight=CPU"):
+        // only its rows are read here, so the draft model need not hold a second full head on the card
         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(w->buffer);
         if (ggml_backend_buffer_is_host(w->buffer) || strncmp(ggml_backend_buft_name(buft), "CUDA", 4) != 0) {
-            say(GGML_LOG_LEVEL_WARN, std::string("draft vocabulary: output.weight is in a '") + ggml_backend_buft_name(buft) +
-                    "' buffer, not on a card, the full head is used");
-            return;
+            ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if (gpu == nullptr || strncmp(ggml_backend_buft_name(ggml_backend_dev_buffer_type(gpu)), "CUDA", 4) != 0) {
+                say(GGML_LOG_LEVEL_WARN, std::string("draft vocabulary: output.weight is in a '") + ggml_backend_buft_name(buft) +
+                        "' buffer and there is no CUDA device, the full head is used");
+                return;
+            }
+            say(GGML_LOG_LEVEL_INFO, std::string("draft vocabulary: output.weight is in a '") + ggml_backend_buft_name(buft) +
+                    "' buffer, the subset head goes to " + ggml_backend_dev_name(gpu));
+            buft = ggml_backend_dev_buffer_type(gpu);
         }
         if (cuda_proc("ggml_backend_cuda_custom_set_stream") == nullptr || cuda_proc("ggml_backend_cuda_custom_get_stream") == nullptr) {
             say(GGML_LOG_LEVEL_WARN, "draft vocabulary: the CUDA backend does not export the custom op stream calls, the full head is used");

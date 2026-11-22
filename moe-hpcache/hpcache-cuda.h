@@ -163,7 +163,26 @@ struct hpcache_stage_args {
     const void * src[4]    = {};     // arena device address of expert 0 of each tensor
     size_t       bytes[4]  = {};     // bytes of one expert, also the distance between experts
     void *       dst[4]    = {};     // staging slot 0 of each tensor
+    // admission from staging: staged expert j < hpcache_admit_max is also written into pool slot admit_slot[j] of the layer's pool
+    // tensors (pool[t] + slot * bytes[t]), and its id into admitted[j] (-1 when nothing was written). admit_slot and admitted are
+    // device addresses of mapped page-locked host memory, so the host changes the slots between steps without a new capture.
+    void *                   pool[4]    = {};        // slot 0 of each pool tensor, NULL: no admission
+    const volatile int32_t * admit_slot = nullptr;   // hpcache_admit_max entries, -1: off
+    volatile int32_t *       admitted   = nullptr;   // hpcache_admit_max entries
 };
+static constexpr int hpcache_admit_max = 2;
+
+// The experts of a window of n_tok tokens that table maps to a slot (table[e] >= 0), as one multi-token expert op: the distinct
+// slots in first-seen order are the n_u columns (the rest -1); out_ids[t * n_u + u] is the slot of column u for token t when token
+// t routed to it, else -1 (the multi-token matvec skips it), out_w the token's router weight for it, else 0. Every token that routes
+// an expert computes it in the same column, so one block of the matvec reads its weights once for the window. Either output may
+// be NULL (the ids and the weights are two graph ops).
+void hpcache_cuda_window_union(void * stream, const int32_t * ids, int ids_stride, const float * w, int w_stride, int n_tok, int k,
+        const int32_t * table, int n_expert, int n_u, int32_t * out_ids, float * out_w);
+
+// Slot table entries: >= 0 the pool slot, -1 a miss, -2 on the second card, -3 a miss that the pool wants (hot: its score beats
+// the weakest resident expert); the PCIe path stages hot misses first, so that admission from staging takes them.
+static constexpr int32_t hpcache_slot_hot = -3;
 // With side the copy runs on a stream of its own that forks from `stream` at this point, so what is queued on `stream` after
 // it computes while the copy runs; hpcache_cuda_pcie_stage_join makes `stream` wait for the copy.
 void hpcache_cuda_pcie_stage(void * stream, const int32_t * ids, const int32_t * table, int k, int n_expert, int m,
@@ -179,16 +198,32 @@ void hpcache_cuda_pcie_stage_join(void * stream);
 #else
 #define HPCACHE_HD
 #endif
+// The single-token PCIe share: of the n misses (miss[] holds their positions in the token's top-k, in routing order), the g that
+// the GPU takes: the hot ones first, from the end of the routing order, then the others from the end (without hot misses: the last
+// g, as before). out[j] = position in the top-k of the j-th selected expert. The stage kernel, the select kernel and the CPU
+// follower all call this, so they agree on the set and the order.
+HPCACHE_HD static inline void hpcache_pcie_pick(const int * miss, const bool * hot, int n, int g, int * out) {
+    int c = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = n - 1; i >= 0 && c < g; --i) {
+            if (hot[i] == (pass == 0)) {
+                out[c++] = miss[i];
+            }
+        }
+    }
+}
+
 static constexpr int hpcache_window_distinct = 256;   // distinct missed experts that the selection looks at
 // lane model of a window, microseconds: first card fixed / per pool hit / per staged expert, CPU fixed / per distinct expert
 struct hpcache_win_model {
     float g0 = 74.0f, gh = 9.0f, gs = 150.0f, c0 = 17.0f, cc = 83.0f;
 };
 
-// hit(e) tells whether expert e is in the pool. Returns the number of selected experts, they are written to sel[].
-template <class Hit>
+// hit(e) tells whether expert e is in the pool, hot(e) whether it is a hot miss (a tie of the token count goes to a hot one).
+// Returns the number of selected experts, they are written to sel[].
+template <class Hit, class Hot>
 HPCACHE_HD static inline int hpcache_window_select(const int32_t * ids, int stride, int n_tok, int k, int n_expert,
-        Hit hit, int cap, const hpcache_win_model & mdl, int32_t * sel) {
+        Hit hit, Hot hot, int cap, const hpcache_win_model & mdl, int32_t * sel) {
     int32_t ex[hpcache_window_distinct];
     int     cnt[hpcache_window_distinct];
     int nd = 0;
@@ -228,11 +263,11 @@ HPCACHE_HD static inline int hpcache_window_select(const int32_t * ids, int stri
             best_g = g;
         }
     }
-    // the experts that most tokens share first, a tie goes to the first one seen
+    // the experts that most tokens share first, a tie goes to a hot one, then to the first one seen
     for (int j = 0; j < best_g; ++j) {
         int at = 0;
         for (int i = 1; i < nd; ++i) {
-            if (cnt[i] > cnt[at]) {
+            if (cnt[i] > cnt[at] || (cnt[i] == cnt[at] && cnt[i] >= 0 && hot(ex[i]) && !hot(ex[at]))) {
                 at = i;
             }
         }
@@ -257,6 +292,32 @@ void hpcache_cuda_scatter_logits(void * stream, const float * sub, const int32_t
 
 // the device address of a registered host pointer, NULL when it is not registered for mapping
 void * hpcache_cuda_host_device_ptr(const void * ptr);
+
+// A range of device virtual memory that is reserved once and backed by physical memory up to `mapped` bytes: the expert pool of a
+// layer lives in one, so growing it maps more memory behind the same addresses and no graph that points at it goes stale.
+struct hpcache_vmm {
+    uint64_t base     = 0;       // device address, 0 when not reserved
+    size_t   reserved = 0;
+    size_t   mapped   = 0;
+    size_t   gran     = 0;       // allocation granularity of the device
+    int      device   = -1;
+    uint64_t handles[64] = {};   // physical allocations, in address order
+    size_t   sizes[64]   = {};
+    int      n_handles   = 0;
+};
+// reserve max_bytes (rounded up to the granularity) on device; false when the driver has no virtual memory management
+bool hpcache_vmm_reserve(hpcache_vmm & v, int device, size_t max_bytes);
+// back the range with physical memory up to at least `bytes` (rounded up to the granularity), in one new allocation; false when the
+// device is out of memory or the range is full (nothing changes then)
+bool hpcache_vmm_map(hpcache_vmm & v, size_t bytes);
+void hpcache_vmm_free(hpcache_vmm & v);
+
+// the LUID of a device (Windows, to find its DXGI adapter); false elsewhere or when the driver gives none
+bool hpcache_cuda_device_luid(int device, unsigned char luid[8]);
+
+// page-locked host memory mapped into the device: *host for the CPU, *dev for kernels; zeroed. false on failure.
+bool hpcache_cuda_mapped_alloc(int device, size_t bytes, void ** host, void ** dev);
+void hpcache_cuda_mapped_free(void * host);
 
 // page-lock (pin = true) or release a host range for the current device, false on refusal
 bool hpcache_cuda_host_register(void * ptr, size_t nbytes, bool pin);
