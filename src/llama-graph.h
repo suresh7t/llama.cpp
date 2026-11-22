@@ -1000,6 +1000,11 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.bridge_rows != other.cparams.bridge_rows || cparams.bridge_row0 != other.cparams.bridge_row0 ||
+                cparams.bridge_tok != other.cparams.bridge_tok || cparams.bridge_h != other.cparams.bridge_h) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1077,6 +1082,13 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    // MTP bridge (llama-ext.h): a source graph keeps argmax(logits) and its h rows on the device,
+    // a draft graph names the inputs those rows are copied into
+    ggml_tensor * t_bridge_tok    = nullptr; // I32 [n_tokens]
+    ggml_tensor * t_bridge_h      = nullptr; // F32 [n_embd_out, n_tokens]
+    ggml_tensor * t_bridge_in_tok = nullptr; // I32 [n_tokens], input
+    ggml_tensor * t_bridge_in_h   = nullptr; // F32 [n_embd_out, n_tokens], input
 
     std::vector<ggml_tensor *> t_layer_inp;
 

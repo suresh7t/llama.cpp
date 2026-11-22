@@ -16,6 +16,8 @@
 #ifdef _WIN32
 #    define WIN32_LEAN_AND_MEAN
 #    include <windows.h>
+#    include <dxgi1_4.h>
+#    pragma comment(lib, "dxgi.lib")
 #else
 #    include <dlfcn.h>
 #endif
@@ -122,6 +124,19 @@ struct hpcache_decoder::layer {
     ggml_tensor *         p_gate_up = nullptr;
     int                   n_slots = 0;
     int                   spare = -1;    // empty slot that receives the next copy, -1 when none or in flight
+    hpcache_vmm           vmm[3];        // pool_vmm: the ranges of gate, up and down
+    bool                  vmm_on  = false;
+    bool                  vmm_off = false;
+    int                   aslot[hpcache_admit_max] = { -1, -1 };   // stage_admit: unmapped slots that the stage kernels write their first experts into
+    std::vector<uint8_t>  hot;           // stage_hot: misses whose score beats the weakest resident expert (table entry hpcache_slot_hot)
+    bool is_aslot(int s) const {
+        for (int j = 0; j < hpcache_admit_max; ++j) {
+            if (aslot[j] == s) {
+                return true;
+            }
+        }
+        return false;
+    }
     std::vector<int32_t>  slot_expert;   // expert held by each slot, -1 when empty
     std::vector<int32_t>  slot_of;       // slot of each expert, -1 when not resident
     std::vector<float>    score;         // recent routing weight of each expert
@@ -161,6 +176,9 @@ struct hpcache_decoder::layer {
     ~layer() {
         if (pool_buf != nullptr) {
             ggml_backend_buffer_free(pool_buf);
+        }
+        for (auto & v : vmm) {
+            hpcache_vmm_free(v);
         }
         if (pool_ctx != nullptr) {
             ggml_free(pool_ctx);
@@ -430,6 +448,12 @@ hpcache_decoder::~hpcache_decoder() {
                 (long long) n_swap_kernel, (long long) n_swap_launches, (long long) n_swap_copier);
         log(GGML_LOG_LEVEL_INFO, buf);
     }
+    if (adm_host != nullptr) {
+        char buf[200];
+        snprintf(buf, sizeof(buf), "stage admit: %lld staged experts seen in the admit slots, %lld mapped without a copy, %lld refused",
+                (long long) n_stage_seen, (long long) n_stage_admitted, (long long) n_stage_refused);
+        log(GGML_LOG_LEVEL_INFO, buf);
+    }
     if (copy_batches > 0) {
         char buf[256];
         snprintf(buf, sizeof(buf),
@@ -560,6 +584,8 @@ hpcache_decoder::~hpcache_decoder() {
         pcie_buf = nullptr;
     }
     hpcache_cuda_tables_free(tables);
+    hpcache_cuda_mapped_free(adm_host);
+    adm_host = adm_dev = nullptr;
     hpcache_doorbell_free(db);
     hpcache_cuda_keepalive_stop(gpu2_keepalive);
     if (gpu2_stage_buf != nullptr) {
@@ -636,6 +662,38 @@ static ggml_tensor * build_experts(ggml_context * ctx, ggml_tensor * gate_up_exp
     // sum over the routed experts in two nodes, every node costs a thread barrier on the CPU
     ggml_tensor * by_row = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, experts, n_embd, m))); // [m, n_embd]
     return ggml_reshape_2d(ctx, ggml_sum_rows(ctx, by_row), n_embd, 1);
+}
+
+// The same for a window of n_tok tokens in the union layout (hpcache_cuda_window_union): x [n_embd, 1, n_tok], ids [n_u, n_tok],
+// w [1, n_u, n_tok]; returns [n_embd, n_tok]. ggml-cuda runs the expert ops as its multi-token MoE matvec (mul_mat_vec_q_moe),
+// which skips a negative id (our patch, mmvq.cu); the caller keeps n_tok small enough that ggml-cuda picks that kernel.
+static ggml_tensor * build_experts_window(ggml_context * ctx, ggml_tensor * gate_up_exps, ggml_tensor * gate_exps,
+        ggml_tensor * up_exps, ggml_tensor * down_exps, ggml_tensor * x, ggml_tensor * ids, ggml_tensor * w,
+        int n_embd, int n_u, int n_tok, float clamp) {
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * up   = nullptr;
+    if (gate_up_exps != nullptr) {
+        ggml_tensor * gate_up = ggml_mul_mat_id(ctx, gate_up_exps, x, ids);
+        const int64_t n_ff = gate_up->ne[0] / 2;
+        gate = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+        up   = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+    } else {
+        up   = ggml_mul_mat_id(ctx, up_exps,   x, ids);
+        gate = ggml_mul_mat_id(ctx, gate_exps, x, ids);
+    }
+    ggml_tensor * act = nullptr;
+    constexpr float eps = 1e-6f;
+    if (gate_exps != nullptr && clamp > eps) {
+        up   = ggml_clamp(ctx, up, -clamp, clamp);
+        gate = ggml_clamp(ctx, ggml_silu(ctx, gate), -INFINITY, clamp);
+        act  = ggml_mul(ctx, gate, up);
+    } else {
+        act = ggml_swiglu_split(ctx, gate, up);
+    }
+    ggml_tensor * experts = ggml_mul_mat_id(ctx, down_exps, act, ids);   // [n_embd, n_u, n_tok]
+    experts = ggml_mul(ctx, experts, w);
+    ggml_tensor * by_row = ggml_cont(ctx, ggml_permute(ctx, experts, 1, 0, 2, 3));   // [n_u, n_embd, n_tok]
+    return ggml_reshape_2d(ctx, ggml_sum_rows(ctx, by_row), n_embd, n_tok);
 }
 
 hpcache_decoder::cpu_graph * hpcache_decoder::cpu_graph_for(layer & l, int m) {
@@ -918,12 +976,62 @@ void hpcache_decoder::alloc_pool(layer & l, int il) {
         return;
     }
     ggml_tensor ** dst[4] = { &l.p_gate, &l.p_up, &l.p_down, &l.p_gate_up };
-    for (int i = 0; i < 4; ++i) {
-        if (src[i] != nullptr) {
-            *dst[i] = ggml_new_tensor_3d(l.pool_ctx, src[i]->type, src[i]->ne[0], src[i]->ne[1], n_slots);
+    // Virtual memory: each pool tensor is a reserved range for every expert of the layer, backed by physical memory for the slots
+    // in use. The tensor keeps that full shape and address, so growing maps more memory and no captured graph goes stale.
+    // HPCACHE_POOL_VMM=0: a plain buffer of the slots (growing then has to happen before any decode graph is captured).
+    static const bool vmm_env = [] { const char * e = getenv("HPCACHE_POOL_VMM"); return e == nullptr || atoi(e) != 0; }();
+    if (vmm_env && src[3] == nullptr && !l.vmm_off) {
+        bool ok = true;
+        int got = n_slots;
+        for (int i = 0; i < 3 && ok; ++i) {
+            if (src[i] == nullptr) {
+                continue;
+            }
+            const size_t nb2 = src[i]->nb[2];
+            ok = hpcache_vmm_reserve(l.vmm[i], pool_device_index, nb2 * size_t(l.n_expert)) && hpcache_vmm_map(l.vmm[i], nb2 * size_t(n_slots));
+            if (ok) {
+                got = std::min(got, int(std::min<size_t>(l.vmm[i].mapped / nb2, size_t(l.n_expert))));
+            }
+        }
+        if (ok) {
+            // ggml places an op by the buffer of its sources: a small buffer of the device carries the tensors, the data is the range
+            l.pool_buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(pool_dev), 256);
+        }
+        if (ok && l.pool_buf != nullptr) {
+            ggml_backend_buffer_set_usage(l.pool_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (int i = 0; i < 3; ++i) {
+                if (src[i] != nullptr) {
+                    ggml_tensor * t = ggml_new_tensor_3d(l.pool_ctx, src[i]->type, src[i]->ne[0], src[i]->ne[1], l.n_expert);
+                    t->data   = (void *) (uintptr_t) l.vmm[i].base;
+                    t->buffer = l.pool_buf;
+                    *dst[i] = t;
+                }
+            }
+            l.vmm_on = true;
+            n_slots = got;
+        } else {
+            for (auto & v : l.vmm) {
+                hpcache_vmm_free(v);
+            }
+            if (l.pool_buf != nullptr) {
+                ggml_backend_buffer_free(l.pool_buf);
+                l.pool_buf = nullptr;
+            }
+            if (!vmm_warned) {
+                vmm_warned = true;
+                log(GGML_LOG_LEVEL_WARN, "GPU expert pool: no virtual memory for the pool, plain buffers (grown at the first step)");
+            }
         }
     }
-    l.pool_buf = ggml_backend_alloc_ctx_tensors_from_buft(l.pool_ctx, ggml_backend_dev_buffer_type(pool_dev));
+    if (!l.vmm_on) {
+        for (int i = 0; i < 4; ++i) {
+            if (src[i] != nullptr) {
+                *dst[i] = ggml_new_tensor_3d(l.pool_ctx, src[i]->type, src[i]->ne[0], src[i]->ne[1], n_slots);
+            }
+        }
+        l.pool_buf = ggml_backend_alloc_ctx_tensors_from_buft(l.pool_ctx, ggml_backend_dev_buffer_type(pool_dev));
+        any_plain_pool = true;
+    }
     if (tables.d == nullptr) {
         // layer indices are small; 256 tables of n_expert entries are 0.5 MiB
         hpcache_cuda_tables_alloc(tables, 256, l.n_expert);
@@ -941,6 +1049,10 @@ void hpcache_decoder::alloc_pool(layer & l, int il) {
             ggml_backend_buffer_free(l.pool_buf);
             l.pool_buf = nullptr;
         }
+        for (auto & v : l.vmm) {
+            hpcache_vmm_free(v);
+        }
+        l.vmm_on = false;
         ggml_free(l.pool_ctx);
         l.pool_ctx = nullptr;
         l.p_gate = l.p_up = l.p_down = l.p_gate_up = nullptr;
@@ -955,8 +1067,17 @@ void hpcache_decoder::alloc_pool(layer & l, int il) {
     pool_used += size_t(n_slots) * slot_bytes;
 
     // the first slots come from the profile, in rank order; the last slot stays empty as the spare
-    const int n_seed = (opts.spare_slot && n_slots >= 2) ? n_slots - 1 : n_slots;
+    int n_seed = (opts.spare_slot && n_slots >= 2) ? n_slots - 1 : n_slots;
     l.spare = n_seed < n_slots ? n_slots - 1 : -1;
+    // stage_admit: the slots after the seeded ones stay unmapped for the stage kernels (the layer keeps at least one mapped slot)
+    l.hot.assign(l.n_expert, 0);
+    if (opts.stage_admit && l.pcie && il >= 0 && il < adm_layers) {
+        const int na = std::max(1, std::min(opts.admit_slots, hpcache_admit_max));
+        for (int j = 0; j < na && n_seed >= 2; ++j) {
+            --n_seed;
+            l.aslot[j] = n_seed;
+        }
+    }
     int next = 0;
     for (int64_t i = rank_base; i < pool_rank_limit && next < n_seed; ++i) {
         if (profile[i].first != il || profile[i].second >= l.n_expert) {
@@ -971,6 +1092,7 @@ void hpcache_decoder::alloc_pool(layer & l, int il) {
     hpcache_cuda_copy_wait();
     stage_table(l);
     flush_tables();
+    arm_admit(l);
 }
 
 // Free memory of the pool device as total minus used, read from NVML. cudaMemGetInfo reports 0 once the share the OS
@@ -1008,6 +1130,45 @@ static bool nvml_used_bytes(const char * pci_bus_id, size_t & total, size_t & us
     total = (size_t) m.total;
     used  = (size_t) m.used;
     return true;
+}
+
+// The video memory budget that Windows (WDDM) grants this process on the adapter of the device, and what the process uses of it.
+// Above the budget the OS pages allocations out to system memory and their kernels read them over PCIe (the MTP head ran 20 times
+// slower, see init_pool). NVML's free memory does not show the budget. false off Windows or when the adapter is not found.
+static bool wddm_memory(int device, size_t & budget, size_t & usage) {
+#ifdef _WIN32
+    unsigned char luid[8];
+    if (device < 0 || !hpcache_cuda_device_luid(device, luid)) {
+        return false;
+    }
+    IDXGIFactory1 * factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **) &factory))) {
+        return false;
+    }
+    bool ok = false;
+    IDXGIAdapter1 * adapter = nullptr;
+    for (UINT i = 0; !ok && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 desc;
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && memcmp(&desc.AdapterLuid, luid, 8) == 0) {
+            IDXGIAdapter3 * a3 = nullptr;
+            if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), (void **) &a3))) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO info;
+                if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+                    budget = (size_t) info.Budget;
+                    usage  = (size_t) info.CurrentUsage;
+                    ok = true;
+                }
+                a3->Release();
+            }
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return ok;
+#else
+    (void) device; (void) budget; (void) usage;
+    return false;
+#endif
 }
 
 bool hpcache_decoder::device_free_bytes(ggml_backend_dev_t dev, size_t & free_bytes, size_t & total_bytes) const {
@@ -1197,24 +1358,37 @@ void hpcache_decoder::grow_pool() {
     if (!opts.grow || profile.empty()) {
         return;
     }
-    copier_wait();
-    if (!pending.empty()) {
-        return;
-    }
+    // the swaps of the last round land and are mapped first: the slots are copied into the new buffers below
+    publish_pending();
     hpcache_cuda_set_device(pool_device_index);
 
     size_t free_bytes = 0, total_bytes = 0;
     device_free_bytes(free_bytes, total_bytes);
 
-    const size_t keep = std::max(opts.grow_margin_bytes, pool_headroom);   // growing must not eat the headroom again
-    if (free_bytes <= keep) {
-        char msg[200];
-        snprintf(msg, sizeof(msg), "GPU expert pool not grown: %.0f MiB free, the margin needs %.0f MiB",
-                free_bytes / 1048576.0, keep / 1048576.0);
+    // Grown after opts.grow_after decode steps, when the draft context, the compute buffers and the graphs of every window size
+    // exist: only the margin stays free. Grown at the first step (grow_after 0), the headroom for what loads later stays free too.
+    const bool late = opts.grow_after > 0 && !any_plain_pool && n_decode.load() >= opts.grow_after;
+    const size_t keep = late ? opts.grow_margin_bytes : std::max(opts.grow_margin_bytes, pool_headroom);
+    size_t avail = free_bytes > keep ? free_bytes - keep : 0;
+    // on Windows the limit is the process budget of WDDM, not the free memory of the card
+    size_t wddm_budget = 0, wddm_usage = 0;
+    const bool wddm = wddm_memory(pool_device_index, wddm_budget, wddm_usage);
+    // HPCACHE_WDDM_BUDGET=0: grow to the free memory of the card only (the budget is then only logged)
+    static const bool wddm_cap = [] { const char * e = getenv("HPCACHE_WDDM_BUDGET"); return e == nullptr || atoi(e) != 0; }();
+    if (wddm && wddm_cap) {
+        avail = std::min(avail, wddm_budget > wddm_usage + keep ? wddm_budget - wddm_usage - keep : size_t(0));
+    }
+    {
+        char msg[300];
+        snprintf(msg, sizeof(msg), "GPU expert pool growth at step %lld: %.0f MiB free (NVML)%s, margin %.0f MiB, %.0f MiB to add",
+                (long long) n_decode.load(), free_bytes / 1048576.0,
+                wddm ? (", WDDM budget " + std::to_string(wddm_budget >> 20) + " MiB, used " + std::to_string(wddm_usage >> 20) + " MiB").c_str() : "",
+                keep / 1048576.0, avail / 1048576.0);
         log(GGML_LOG_LEVEL_INFO, msg);
+    }
+    if (avail == 0) {
         return;
     }
-    size_t avail = free_bytes - keep;
     bool full = false;   // an allocation failed: the device is at capacity
 
     // the next ranks of the profile that the layers can take
@@ -1259,6 +1433,51 @@ void hpcache_decoder::grow_pool() {
         }
         const int n_old = l.n_slots;
         const int n_new = n_old + (int) extra.size();
+
+        if (l.vmm_on) {
+            // more physical memory behind the same addresses (rounded down to the granularity, so the margin holds); the
+            // resident slots stay where they are and the graphs that point at them stay valid
+            const ggml_tensor * pt[3] = { l.p_gate, l.p_up, l.p_down };
+            int n_got = l.n_expert;
+            size_t before = 0, after = 0;
+            for (int i = 0; i < 3; ++i) {
+                if (pt[i] == nullptr) {
+                    continue;
+                }
+                const size_t nb2 = pt[i]->nb[2];
+                before += l.vmm[i].mapped;
+                const size_t want = size_t(n_new) * nb2 / l.vmm[i].gran * l.vmm[i].gran;
+                if (want > l.vmm[i].mapped && !hpcache_vmm_map(l.vmm[i], want)) {
+                    full = true;
+                }
+                after += l.vmm[i].mapped;
+                n_got = std::min(n_got, int(l.vmm[i].mapped / nb2));
+            }
+            n_got = std::max(n_got, n_old);
+            // the new slots stay empty: admission fills empty slots first, with the experts the routing asks for, through the
+            // asynchronous swap copies. Loading them here would stall the step (3 GB at 14 GB/s is 0.2 s); HPCACHE_GROW_LOAD=1 does
+            static const bool load_now = getenv("HPCACHE_GROW_LOAD") != nullptr && atoi(getenv("HPCACHE_GROW_LOAD")) != 0;
+            l.slot_expert.resize(n_got, -1);
+            if (load_now) {
+                const int n_extra = std::min(n_got - n_old, (int) extra.size());
+                for (int j = 0; j < n_extra; ++j) {
+                    if (!load_slot(l, n_old + j, extra[j])) {
+                        break;
+                    }
+                    l.score[extra[j]] = 3.0f;
+                }
+                hpcache_cuda_copy_wait();
+            }
+            l.n_slots = n_got;
+            stage_table(l);
+            added_bytes += after - before;
+            n_grown += n_got - n_old;
+            n_layers_grown += n_got > n_old;
+            if (full) {
+                break;
+            }
+            continue;
+        }
 
         ggml_tensor * cur[4] = { l.p_gate, l.p_up, l.p_down, nullptr };
         // the old buffer goes first: its slots come again from the host copies, so the layer needs no room twice
@@ -1328,6 +1547,10 @@ void hpcache_decoder::grow_pool() {
         ++n_layers_grown;
     }
     flush_tables();
+    // the admit slots of the grown layers are in new buffers: what the last step staged into them is gone
+    for (auto & entry : added) {
+        arm_admit(*entry.first);
+    }
     pool_used += added_bytes;
     pool_slots += n_grown;
     pool_rank_limit = std::min<int64_t>(rank, (int64_t) profile.size());
@@ -1346,7 +1569,12 @@ void hpcache_decoder::stage_table(layer & l) {
         return;
     }
     memcpy(l.h_table, l.slot_of.data(), size_t(l.n_expert) * sizeof(int32_t));
-    // -1: not on a GPU, -2: on the second card (neither the pool nor the PCIe path computes it)
+    // -1: not on a GPU, -2: on the second card (neither the pool nor the PCIe path computes it), -3: a miss the pool wants
+    for (int e = 0; e < (int) l.hot.size(); ++e) {
+        if (l.hot[e] && l.slot_of[e] < 0) {
+            l.h_table[e] = hpcache_slot_hot;
+        }
+    }
     for (int e = 0; e < (int) l.slot2_of.size(); ++e) {
         if (l.slot2_of[e] >= 0) {
             l.h_table[e] = -2;
@@ -1558,6 +1786,181 @@ void hpcache_decoder::publish_pending() {
     flush_tables();
 }
 
+// stage_admit: point the stage kernels of layer l at its admit slot (-1 when it has none). Only between steps: the kernels of a
+// running graph read the value.
+void hpcache_decoder::arm_admit(layer & l) {
+    constexpr int A = hpcache_admit_max;
+    if (l.aslot[0] < 0 || l.table_index < 0 || l.table_index >= adm_layers) {
+        return;
+    }
+    if (adm_host == nullptr) {
+        void * h = nullptr;
+        void * d = nullptr;
+        if (!hpcache_cuda_mapped_alloc(pool_device_index, size_t(2 * adm_layers * A) * sizeof(int32_t), &h, &d)) {
+            log(GGML_LOG_LEVEL_WARN, "stage admit: no mapped memory, off");
+            opts.stage_admit = false;
+            for (int & s : l.aslot) {
+                s = -1;
+            }
+            return;
+        }
+        adm_host = static_cast<int32_t *>(h);
+        adm_dev  = static_cast<int32_t *>(d);
+        for (int i = 0; i < 2 * adm_layers * A; ++i) {
+            adm_host[i] = -1;
+        }
+    }
+    for (int j = 0; j < A; ++j) {
+        adm_host[l.table_index * A + j] = l.aslot[j];
+        adm_host[adm_layers * A + l.table_index * A + j] = -1;
+    }
+}
+
+hpcache_stage_args hpcache_decoder::stage_args(int il, const hpcache_stage_args & base) {
+    hpcache_stage_args a = base;
+    if (!opts.stage_admit || adm_dev == nullptr) {
+        return a;
+    }
+    layer * l = nullptr;
+    {
+        hpcache_sync::spin_guard lock(layers_lock);
+        const auto it = layers.find(il);
+        if (it != layers.end()) {
+            l = it->second.get();
+        }
+    }
+    if (l == nullptr || l->aslot[0] < 0 || l->table_index < 0) {
+        return a;
+    }
+    // the pool tensors in the order of the staged ones (init_pcie: gate, up, down, gate_up, skipping the missing), same expert size
+    const ggml_tensor * src[4]  = { l->t_gate, l->t_up, l->t_down, l->t_gate_up };
+    const ggml_tensor * pool[4] = { l->p_gate, l->p_up, l->p_down, l->p_gate_up };
+    int n = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (src[i] == nullptr) {
+            continue;
+        }
+        if (n >= a.n_tensors || pool[i] == nullptr || pool[i]->data == nullptr || pool[i]->nb[2] != a.bytes[n] ||
+                reinterpret_cast<uintptr_t>(pool[i]->data) % 16 != 0) {
+            return base;
+        }
+        a.pool[n++] = pool[i]->data;
+    }
+    a.admit_slot = adm_dev + l->table_index * hpcache_admit_max;
+    a.admitted   = adm_dev + adm_layers * hpcache_admit_max + l->table_index * hpcache_admit_max;
+    return a;
+}
+
+// stage_admit, at the start of an admission round (the device is idle): the expert that the last step's stage kernel wrote into a
+// layer's admit slot is mapped when it beats the weakest resident expert (or a slot is empty); the slot it replaces becomes the
+// admit slot. No copy: the data is already there.
+void hpcache_decoder::admit_staged(std::vector<layer *> & touched) {
+    if (!opts.stage_admit || adm_host == nullptr) {
+        return;
+    }
+    constexpr int A = hpcache_admit_max;
+    for (auto & entry : layers) {
+        layer & l = *entry.second;
+        if (l.aslot[0] < 0 || l.table_index < 0 || l.table_index >= adm_layers) {
+            continue;
+        }
+        bool changed = false;
+        for (int j = 0; j < A; ++j) {
+            int32_t & rec = adm_host[adm_layers * A + l.table_index * A + j];
+            const int e = rec;
+            rec = -1;
+            if (l.aslot[j] < 0 || e < 0 || e >= l.n_expert || l.slot_of[e] >= 0 || (!l.slot2_of.empty() && l.slot2_of[e] >= 0)) {
+                continue;
+            }
+            ++n_stage_seen;
+            int victim = -1;
+            for (int s = 0; s < l.n_slots; ++s) {
+                if (s == l.spare || l.is_aslot(s)) {
+                    continue;
+                }
+                if (l.slot_expert[s] < 0) {
+                    victim = s;
+                    break;
+                }
+                if (victim < 0 || l.score[l.slot_expert[s]] < l.score[l.slot_expert[victim]]) {
+                    victim = s;
+                }
+            }
+            if (victim < 0 || (l.slot_expert[victim] >= 0 && l.score[e] <= l.score[l.slot_expert[victim]] + 1.0f)) {
+                ++n_stage_refused;
+                continue;
+            }
+            const int old = l.slot_expert[victim];
+            if (old >= 0) {
+                l.slot_of[old] = -1;
+            }
+            l.slot_expert[victim] = -1;
+            l.slot_expert[l.aslot[j]] = e;
+            l.slot_of[e] = l.aslot[j];
+            l.score[e] = std::max(l.score[e], 3.0f);
+            l.aslot[j] = victim;
+            changed = true;
+            ++n_stage_admitted;
+        }
+        if (changed) {
+            arm_admit(l);
+            touched.push_back(&l);
+        }
+    }
+}
+
+// stage_hot: per layer, the misses whose score beats the weakest resident expert by the admission gain, at most 16 (the best);
+// the slot table marks them hpcache_slot_hot so that the PCIe path stages them first. Run after the scores have decayed.
+void hpcache_decoder::mark_hot() {
+    if (!opts.stage_hot || !opts.stage_admit) {
+        return;
+    }
+    for (auto & entry : layers) {
+        layer & l = *entry.second;
+        if (l.aslot[0] < 0 || l.hot.size() != (size_t) l.n_expert) {
+            continue;
+        }
+        float weakest = 1e30f;
+        for (int s = 0; s < l.n_slots; ++s) {
+            if (l.slot_expert[s] >= 0) {
+                weakest = std::min(weakest, l.score[l.slot_expert[s]]);
+            }
+        }
+        const float bar = weakest + 1.0f;
+        int cand[16];
+        int nc = 0;
+        for (int e = 0; e < l.n_expert; ++e) {
+            if (l.slot_of[e] >= 0 || l.score[e] <= bar || (!l.slot2_of.empty() && l.slot2_of[e] >= 0)) {
+                continue;
+            }
+            if (nc < 16) {
+                cand[nc++] = e;
+            } else {
+                int w = 0;
+                for (int i = 1; i < nc; ++i) {
+                    w = l.score[cand[i]] < l.score[cand[w]] ? i : w;
+                }
+                if (l.score[e] > l.score[cand[w]]) {
+                    cand[w] = e;
+                }
+            }
+        }
+        uint8_t next[512];
+        if (l.n_expert > 512) {
+            continue;
+        }
+        memset(next, 0, size_t(l.n_expert));
+        for (int i = 0; i < nc; ++i) {
+            next[cand[i]] = 1;
+        }
+        if (memcmp(next, l.hot.data(), size_t(l.n_expert)) != 0) {
+            memcpy(l.hot.data(), next, size_t(l.n_expert));
+            stage_table(l);
+        }
+    }
+    flush_tables();
+}
+
 // The expert tensors are file backed pages that are read on first use. Touch them all now, in parallel,
 // so that a decode step never stalls on the disk and a measurement is not cold.
 void hpcache_decoder::prefault_layer(layer & l, int il) {
@@ -1723,6 +2126,8 @@ std::unique_ptr<hpcache_decoder::layer> hpcache_decoder::make_layer(const llama_
 static void publish_cb(ggml_tensor * dst, int, int, void * userdata);
 static void remap_ids_cb(ggml_tensor * dst, int, int, void * userdata);
 static void remap_w_cb(ggml_tensor * dst, int, int, void * userdata);
+static void union_ids_cb(ggml_tensor * dst, int, int, void * userdata);
+static void union_w_cb(ggml_tensor * dst, int, int, void * userdata);
 static void pcie_stage_cb(ggml_tensor * dst, int, int, void * userdata);
 static void pcie_join_cb(ggml_tensor * dst, int, int, void * userdata);
 static void pcie_ids_cb(ggml_tensor * dst, int, int, void * userdata);
@@ -1944,6 +2349,38 @@ ggml_tensor * hpcache_decoder::build_layer(const llama_moe_layer_request & req) 
             stg_w = ggml_custom_4d(req.ctx, GGML_TYPE_F32, 1, 1, 1, 1, ssrc, 2, pcie_stage_win_cb, 1, ud_win);
             custom_set_stream(stg_w);
         }
+        // HPCACHE_WIN_UNION=0: one lane per token as before. The union layout needs the skip of negative ids (quantized pool, miss
+        // id -1) and a window small enough for ggml-cuda's multi-token MoE matvec (4 tokens: every architecture's limit or more)
+        static const bool win_union_env = [] { const char * e = getenv("HPCACHE_WIN_UNION"); return e == nullptr || atoi(e) != 0; }();
+        if (win_union_env && octx.miss_id < 0 && req.n_tokens <= 4 && k * req.n_tokens <= 256) {
+            const int n_tok = req.n_tokens;
+            ggml_tensor * x3 = ggml_reshape_3d(req.ctx, req.cur, n_embd, 1, n_tok);
+            // the pool experts of the window, each in one column for all the tokens that route to it
+            const int n_u = std::min(k * n_tok, l->n_slots);
+            ggml_tensor * u_src[4] = { req.selected_experts, req.weights, pub, stg_w };
+            ggml_tensor * u_ids = ggml_custom_4d(req.ctx, GGML_TYPE_I32, n_u, n_tok, 1, 1, u_src, stg_w != nullptr ? 4 : 3, union_ids_cb, 1, ud);
+            custom_set_stream(u_ids);
+            ggml_tensor * u_w = ggml_custom_4d(req.ctx, GGML_TYPE_F32, 1, n_u, n_tok, 1, u_src, 3, union_w_cb, 1, ud);
+            custom_set_stream(u_w);
+            ggml_tensor * all = build_experts_window(req.ctx, l->p_gate_up, l->p_gate, l->p_up, l->p_down, x3, u_ids, u_w,
+                    n_embd, n_u, n_tok, req.swiglu_clamp);
+            if (use_win_pcie) {
+                // the staged experts: the staging slots are already one per expert of the window
+                ggml_tensor * jsrc[2] = { stg_w, all };
+                ggml_tensor * stj = ggml_custom_4d(req.ctx, GGML_TYPE_F32, 1, 1, 1, 1, jsrc, 2, pcie_join_cb, 1, ud_win);
+                custom_set_stream(stj);
+                const int n_s = l->win_cap;
+                ggml_tensor * s_src[3] = { req.selected_experts, req.weights, stj };
+                ggml_tensor * s_ids = ggml_custom_4d(req.ctx, GGML_TYPE_I32, n_s, n_tok, 1, 1, s_src, 3, union_ids_cb, 1, ud_stg);
+                custom_set_stream(s_ids);
+                ggml_tensor * s_w = ggml_custom_4d(req.ctx, GGML_TYPE_F32, 1, n_s, n_tok, 1, s_src, 3, union_w_cb, 1, ud_stg);
+                custom_set_stream(s_w);
+                ggml_tensor * pall = build_experts_window(req.ctx, l->a_gate_up, l->a_gate, l->a_up, l->a_down, x3, s_ids, s_w,
+                        n_embd, n_s, n_tok, req.swiglu_clamp);
+                all = ggml_add(req.ctx, all, pall);
+            }
+            return finish(all, ggml_add(req.ctx, all, merged));
+        }
         for (int t = 0; t < req.n_tokens; ++t) {
             ggml_tensor * ids_t = ggml_view_1d(req.ctx, req.selected_experts, k, size_t(t) * req.selected_experts->nb[1]);
             ggml_tensor * w_t   = ggml_view_1d(req.ctx, req.weights, k, size_t(t) * req.weights->nb[2]);
@@ -2045,6 +2482,25 @@ static void remap_ids_cb(ggml_tensor * dst, int, int, void * userdata) {
             (int) dst->ne[0], c->miss_id, (int32_t *) dst->data);
 }
 
+// the union layout of a window (build_experts_window): src[0] the ids [k, n_tok], src[1] the router weights [1, k, n_tok]
+static void union_ids_cb(ggml_tensor * dst, int, int, void * userdata) {
+    auto * c = static_cast<hpcache_decoder::op_ctx *>(userdata);
+    const ggml_tensor * ids = dst->src[0];
+    const ggml_tensor * w   = dst->src[1];
+    hpcache_cuda_window_union(custom_get_stream(dst), (const int32_t *) ids->data, (int) (ids->nb[1] / sizeof(int32_t)),
+            (const float *) w->data, (int) (w->nb[2] / sizeof(float)), (int) ids->ne[1], (int) ids->ne[0], c->table, c->n_expert,
+            (int) dst->ne[0], (int32_t *) dst->data, nullptr);
+}
+
+static void union_w_cb(ggml_tensor * dst, int, int, void * userdata) {
+    auto * c = static_cast<hpcache_decoder::op_ctx *>(userdata);
+    const ggml_tensor * ids = dst->src[0];
+    const ggml_tensor * w   = dst->src[1];
+    hpcache_cuda_window_union(custom_get_stream(dst), (const int32_t *) ids->data, (int) (ids->nb[1] / sizeof(int32_t)),
+            (const float *) w->data, (int) (w->nb[2] / sizeof(float)), (int) ids->ne[1], (int) ids->ne[0], c->table, c->n_expert,
+            (int) dst->ne[1], nullptr, (float *) dst->data);
+}
+
 static void remap_w_cb(ggml_tensor * dst, int, int, void * userdata) {
     auto * c = static_cast<hpcache_decoder::op_ctx *>(userdata);
     hpcache_cuda_remap_weights(custom_get_stream(dst), (const int32_t *) dst->src[0]->data,
@@ -2063,8 +2519,8 @@ static void pcie_stage_cb(ggml_tensor * dst, int, int, void * userdata) {
     auto * c = static_cast<hpcache_decoder::op_ctx *>(userdata);
     static const bool side = getenv("HPCACHE_PCIE_SIDE") == nullptr || atoi(getenv("HPCACHE_PCIE_SIDE")) != 0;
     hpcache_cuda_pcie_stage(custom_get_stream(dst), (const int32_t *) dst->src[0]->data, c->table,
-            (int) dst->src[0]->ne[0], c->n_expert, c->pcie_m, c->pcie_frac, c->decoder->gtab_dev, *c->stage, side,
-            !stage_skip_unused(c));
+            (int) dst->src[0]->ne[0], c->n_expert, c->pcie_m, c->pcie_frac, c->decoder->gtab_dev, c->decoder->stage_args(c->il, *c->stage),
+            side, !stage_skip_unused(c));
 }
 
 // HPCACHE_WIN_MODEL=g0,gh,gs,c0,cc replaces the lane model of the windows (microseconds)
@@ -2085,8 +2541,8 @@ static void pcie_stage_win_cb(ggml_tensor * dst, int, int, void * userdata) {
     const ggml_tensor * ids = dst->src[0];
     // the window's remap ops map an unstaged expert to miss_id, so with -1 no op reads the unused slots
     hpcache_cuda_pcie_stage_window(custom_get_stream(dst), (const int32_t *) ids->data, (int) (ids->nb[1] / sizeof(int32_t)),
-            (int) ids->ne[1], c->table, (int) ids->ne[0], c->n_expert, c->win_cap, win_model(), c->stage_table, *c->stage, side,
-            !stage_skip_unused(c));
+            (int) ids->ne[1], c->table, (int) ids->ne[0], c->n_expert, c->win_cap, win_model(), c->stage_table,
+            c->decoder->stage_args(c->il, *c->stage), side, !stage_skip_unused(c));
 }
 
 static void pcie_join_cb(ggml_tensor * dst, int, int, void *) {
@@ -2265,7 +2721,17 @@ void hpcache_decoder::serve(uint32_t seq) {
                 const std::vector<int32_t> & slot_of;
                 bool operator()(int e) const { return slot_of[e] >= 0; }
             };
-            win_g = hpcache_window_select(db.ids, db.k, ntok, db.k, l->n_expert, cpu_hit{ l->slot_of }, l->win_cap, win_model(), win_sel);
+            // the table entry hpcache_slot_hot, as stage_table writes it
+            struct cpu_hot {
+                const std::vector<uint8_t> & hot;
+                const std::vector<int32_t> & slot_of;
+                const std::vector<int32_t> & slot2_of;
+                bool operator()(int e) const {
+                    return e < (int) hot.size() && hot[e] && slot_of[e] < 0 && (slot2_of.empty() || slot2_of[e] < 0);
+                }
+            };
+            win_g = hpcache_window_select(db.ids, db.k, ntok, db.k, l->n_expert, cpu_hit{ l->slot_of },
+                    cpu_hot{ l->hot, l->slot_of, l->slot2_of }, l->win_cap, win_model(), win_sel);
             n_pcie_win_experts += win_g;
             ++n_pcie_win_windows;
         }
@@ -2330,7 +2796,29 @@ void hpcache_decoder::serve(uint32_t seq) {
                 int g = gtab_on ? int(db.gtab[hpcache_gtab_index(n2 > 0, hits_here, m)]) : (m * int(*db.frac)) >> 8;
                 g = std::min(g, std::min(opts.pcie_max, db.k));
                 g = std::min(g, m);
-                m -= g;
+                // the GPU's g, picked as the kernels pick them (hot misses first, hpcache_pcie_pick); the CPU keeps the rest in order
+                int  at[32];
+                bool hot_j[32];
+                int  picked[32];
+                for (int j = 0; j < m; ++j) {
+                    at[j] = j;
+                    hot_j[j] = (size_t) ids[j] < l->hot.size() && l->hot[ids[j]] != 0;   // a miss here: not in the pool, not on the second card
+                }
+                hpcache_pcie_pick(at, hot_j, m, g, picked);
+                bool gone[32] = {};
+                for (int j = 0; j < g; ++j) {
+                    gone[picked[j]] = true;
+                }
+                int keep = 0;
+                for (int j = 0; j < m; ++j) {
+                    if (!gone[j]) {
+                        ids[keep] = ids[j];
+                        w[keep]   = w[j];
+                        rk[keep]  = rk[j];
+                        ++keep;
+                    }
+                }
+                m = keep;
                 n_pcie_experts += g;
                 g_logged = g;
             }
@@ -2739,7 +3227,8 @@ void hpcache_decoder::begin(const llama_moe_decode_info & info) {
     }
     HPCACHE_LOG(ring_main, HPE_BEGIN_ENTER, (uint32_t) n_decode.load(), -2);
     HPCACHE_TRACE("begin");
-    if (!pool_grown) {
+    // a plain pool buffer moves when it grows, which only the first step's graphs survive (none is captured yet)
+    if (!pool_grown && (n_decode.load() >= opts.grow_after || any_plain_pool)) {
         grow_pool();
     }
     if (cpu_pool) {
@@ -2756,6 +3245,14 @@ void hpcache_decoder::begin(const llama_moe_decode_info & info) {
 void hpcache_decoder::admit() {
     int64_t a0 = adm_now();
     publish_pending();
+    {
+        std::vector<layer *> staged;
+        admit_staged(staged);
+        for (layer * l : staged) {
+            stage_table(*l);
+        }
+        flush_tables();
+    }
     int64_t a1 = adm_now();
     g_adm_pub += a1 - a0;
 
@@ -2786,7 +3283,7 @@ void hpcache_decoder::admit() {
 
         int victim = -1;
         for (int s = 0; s < l.n_slots; ++s) {
-            if (s == l.spare) {
+            if (s == l.spare || l.is_aslot(s)) {
                 continue;
             }
             if (l.slot_expert[s] < 0) {
@@ -2802,6 +3299,31 @@ void hpcache_decoder::admit() {
         }
         if (l.slot_expert[victim] < 0) {
             fills.push_back({ l.score[best], &l, victim, best });
+            // empty slots (a grown pool): up to 4 of them per round, each with the next best missing expert
+            int s_from = victim + 1;
+            std::vector<int> taken = { best };
+            for (int extra_fill = 1; extra_fill < 4; ++extra_fill) {
+                int s2 = -1;
+                for (int s = s_from; s < l.n_slots; ++s) {
+                    if (s != l.spare && !l.is_aslot(s) && l.slot_expert[s] < 0) {
+                        s2 = s;
+                        break;
+                    }
+                }
+                int e2 = -1;
+                for (int e = 0; e < l.n_expert; ++e) {
+                    if (l.slot_of[e] < 0 && std::find(taken.begin(), taken.end(), e) == taken.end() &&
+                            (e2 < 0 || l.score[e] > l.score[e2])) {
+                        e2 = e;
+                    }
+                }
+                if (s2 < 0 || e2 < 0 || l.score[e2] < 2.0f || (!l.slot2_of.empty() && l.slot2_of[e2] >= 0)) {
+                    break;
+                }
+                fills.push_back({ l.score[e2], &l, s2, e2 });
+                taken.push_back(e2);
+                s_from = s2 + 1;
+            }
         } else if (l.score[best] > l.score[l.slot_expert[victim]] + 1.0f) {
             swaps.push_back({ l.score[best] - l.score[l.slot_expert[victim]], &l, victim, best });
         }
@@ -2872,6 +3394,7 @@ void hpcache_decoder::admit() {
             v *= opts.decay;
         }
     }
+    mark_hot();
     g_adm_decay += adm_now() - a4;
 }
 

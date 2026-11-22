@@ -52,8 +52,16 @@ struct hpcache_pool_options {
     size_t      pin_bytes     = 0;                 // most that is page-locked, 0 = all of it
     size_t      arena_bytes   = 0;                 // cap of that region, 0 = the size of the expert weights
     bool        spare_slot    = false;             // one unmapped slot per layer receives the copy, the victim stays mapped until it lands
+    bool        stage_admit   = true;              // the stage kernels also write their first expert into an unmapped slot of the layer
+                                                   // (its admit slot); the next admission round maps it when it beats the weakest
+                                                   // resident expert, without a copy from the arena. stage_admit=0 or HPCACHE_STAGE_ADMIT=0: off
+    int         admit_slots   = 2;                 // admit slots per layer (1 or 2): the first staged experts that are kept (HPCACHE_ADMIT_SLOTS)
+    bool        stage_hot     = true;              // the PCIe path stages the misses that the pool wants first (score above the weakest
+                                                   // resident expert), so that admission takes them (HPCACHE_STAGE_HOT=0: the last misses in routing order)
     bool        grow          = true;              // at the first decode, add slots from the device memory that is still free
-    size_t      grow_margin_bytes = size_t(150) << 20;   // left free after growing
+    size_t      grow_margin_bytes = size_t(400) << 20;   // left free after growing (below the WDDM budget on Windows)
+    int         grow_after    = 16;                // decode steps before growing, so that every buffer and graph of the run exists
+                                                   // (draft context, windows); 0: at the first step, keeping the headroom free
     bool        gpu2          = false;             // a second CUDA card holds a static pool of the top-ranked experts
     std::string gpu2_name;                         // device name such as CUDA1, empty: the first CUDA card besides the pool's
     size_t      gpu2_pool_bytes    = 0;            // cap of that pool, 0 = free memory minus the reserve
@@ -84,6 +92,8 @@ public:
     // run from the graph, on the stream of the CUDA backend
     void publish(void * stream, int il, const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * w);
     void wait_merge(void * stream, ggml_tensor * dst);
+    // the stage arguments of layer il for a capture: the layer's own, with the pool tensors and the admit slot when admission is on
+    hpcache_stage_args stage_args(int il, const hpcache_stage_args & base);
 
     // userdata of the graph ops
     struct op_ctx {
@@ -200,6 +210,8 @@ private:
     int      pool_device_index = -1;
     bool     pool_init = false;
     bool     pool_grown = false;                  // grow_pool() has run for this pool
+    bool     any_plain_pool = false;              // a layer's pool is a plain buffer (no virtual memory): grow at the first step
+    bool     vmm_warned = false;
     size_t   pool_budget = 0;
     size_t   pool_headroom = 0;                   // left free at sizing, kept by grow_pool()
     size_t   pool_used = 0;
@@ -257,6 +269,16 @@ private:
     bool swap_sources(layer & l);
     bool    swap_kernel_busy = false;
     int64_t n_swap_kernel = 0, n_swap_copier = 0, n_swap_launches = 0;
+    // stage_admit: per layer index il, [il * A, il * A + A) the admit slots the stage kernels write (-1 off), and
+    // [adm_layers * A + il * A, ...) the experts they wrote (-1 none), A = hpcache_admit_max; mapped page-locked memory, written by
+    // the host only between steps
+    static constexpr int adm_layers = 256;
+    void    mark_hot();
+    int32_t * adm_host = nullptr;
+    int32_t * adm_dev  = nullptr;
+    void    arm_admit(layer & l);
+    void    admit_staged(std::vector<layer *> & touched);
+    int64_t n_stage_seen = 0, n_stage_admitted = 0, n_stage_refused = 0;
     std::thread             copier;
     hpcache_sync::spinlock  copier_lock;     // copier_jobs and the copy statistics
     hpcache_sync::signal    copier_work;     // jobs queued or quit

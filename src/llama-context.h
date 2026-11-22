@@ -289,7 +289,38 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // MTP bridge (llama-ext.h)
+    void (*bridge_post_launch)(void *, int32_t, llama_pos, llama_seq_id) = nullptr;
+    void *          bridge_post_launch_ud = nullptr;
+    bool            bridge_src     = false;
+    bool            bridge_last_ok = false;
+
+    // queue the copy of the source's last device rows into this context's bridge buffer and
+    // make the next ubatch read them (cparams.bridge_*), returns false if it cannot
+    bool bridge_prepare(llama_context * src, int32_t dst_row, int32_t n_rows);
+
+    int32_t bridge_tokens(llama_token * out, int32_t n_max);
+
+    void clear_bridge() {
+        if (cparams.bridge_rows > 0) {
+            cparams.bridge_rows = 0;
+            bridge_last_ok      = false;
+        }
+    }
+
 private:
+    ggml_backend_t bridge_backend_of(const ggml_tensor * t) const;
+
+    // the device buffer the bridged rows are copied into (a draft context)
+    ggml_context_ptr          bridge_ctx;
+    ggml_backend_buffer_ptr   bridge_buf;
+    ggml_tensor             * bridge_tok_buf = nullptr;   // I32 [4]
+    ggml_tensor             * bridge_h_buf   = nullptr;   // F32 [n_embd_out, 4]
+
+    // the scheduler uses events (copies of the inputs), so a draft decode launched behind the target's graph
+    // copies its inputs without waiting for its stream
+    bool sched_events = false;
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_params graph_params(

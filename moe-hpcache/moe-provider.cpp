@@ -513,6 +513,9 @@ extern "C" MOE_HPCACHE_EXPORT const llama_moe_provider_api * llama_moe_provider_
         if (!param("grow").empty()) {
             pool.grow = atoi(param("grow").c_str()) != 0;
         }
+        if (!param("grow_after").empty()) {
+            pool.grow_after = std::max(0, atoi(param("grow_after").c_str()));
+        }
         if (!param("grow_margin_mib").empty()) {
             pool.grow_margin_bytes = size_t(atoll(param("grow_margin_mib").c_str())) << 20;
         }
@@ -549,6 +552,24 @@ extern "C" MOE_HPCACHE_EXPORT const llama_moe_provider_api * llama_moe_provider_
         }
         if (const char * e = getenv("HPCACHE_SWAP_KERNEL")) {
             pool.swap_kernel = atoi(e) != 0;
+        }
+        if (!param("stage_admit").empty()) {
+            pool.stage_admit = atoi(param("stage_admit").c_str()) != 0;
+        }
+        if (const char * e = getenv("HPCACHE_STAGE_ADMIT")) {
+            pool.stage_admit = atoi(e) != 0;
+        }
+        if (!param("admit_slots").empty()) {
+            pool.admit_slots = atoi(param("admit_slots").c_str());
+        }
+        if (const char * e = getenv("HPCACHE_ADMIT_SLOTS")) {
+            pool.admit_slots = atoi(e);
+        }
+        if (!param("stage_hot").empty()) {
+            pool.stage_hot = atoi(param("stage_hot").c_str()) != 0;
+        }
+        if (const char * e = getenv("HPCACHE_STAGE_HOT")) {
+            pool.stage_hot = atoi(e) != 0;
         }
         if (!param("arena").empty()) {
             pool.arena = atoi(param("arena").c_str()) != 0;

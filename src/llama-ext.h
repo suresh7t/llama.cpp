@@ -160,6 +160,27 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+//
+// MTP bridge: a draft decode that reads the target's tokens and h rows on the device, launched while the target runs
+//
+
+// called on the decoding thread after the graph of a ubatch is launched, before the context waits for it
+typedef void (*llama_post_launch_fn)(void * user_data, int32_t n_tokens, llama_pos pos0, llama_seq_id seq_id);
+LLAMA_API void llama_set_post_launch_cb(struct llama_context * ctx, llama_post_launch_fn fn, void * user_data);
+
+// small decode graphs of ctx (up to 4 tokens, every token an output) keep argmax(logits) and the h_nextn rows on the device
+LLAMA_API void llama_set_bridge_src(struct llama_context * ctx, bool value);
+
+// one-shot: the next ubatch of ctx_dst copies n_rows token ids and h rows of the last graph of ctx_src into its inputs,
+// starting at row dst_row; the copy is queued after that graph, the graph of ctx_dst waits for it on the device
+LLAMA_API void llama_bridge_next(struct llama_context * ctx_dst, struct llama_context * ctx_src, int32_t dst_row, int32_t n_rows);
+
+// whether the last ubatch of ctx_dst got the rows of its llama_bridge_next
+LLAMA_API bool llama_bridge_ok(struct llama_context * ctx_dst);
+
+// the token ids of the last bridge graph of ctx (synchronizes), returns the count, 0 when the last graph had none
+LLAMA_API int32_t llama_get_bridge_tokens(struct llama_context * ctx, llama_token * out, int32_t n_max);
+
 // the MoE provider of the model (the one in llama_model_params::moe_provider), NULL when it has none
 LLAMA_API const struct llama_moe_provider_api * llama_model_get_moe_provider(const struct llama_model * model);
 

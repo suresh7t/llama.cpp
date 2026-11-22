@@ -618,14 +618,30 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
 
     ggml_tensor * tok_embd;
-    if (ubatch.token) {
+    ggml_tensor * h = inp->h;
+
+    // MTP bridge (fused speculative rounds): the last rows take their token ids and h rows from device tensors
+    // the target's graph filled, the leading rows come from the inputs
+    const int64_t n_br = cparams.bridge_rows;
+    const int64_t r0   = cparams.bridge_row0;
+    if (n_br > 0 && ubatch.token && cparams.bridge_tok && cparams.bridge_h && r0 >= 1 && r0 + n_br == n_tokens &&
+            cparams.bridge_h->ne[0] == h->ne[0]) {
+        ggml_tensor * e_in = ggml_get_rows(ctx0, model.tok_embd, ggml_view_1d(ctx0, inp->tokens, r0, 0));
+        ggml_tensor * e_br = ggml_get_rows(ctx0, model.tok_embd, ggml_view_1d(ctx0, cparams.bridge_tok, n_br, 0));
+        tok_embd = ggml_concat(ctx0, e_in, e_br, 1);
+
+        ggml_tensor * h_in = ggml_view_2d(ctx0, inp->h, h->ne[0], r0, inp->h->nb[1], 0);
+        ggml_tensor * h_br = ggml_view_2d(ctx0, cparams.bridge_h, h->ne[0], n_br, cparams.bridge_h->nb[1], 0);
+        h = ggml_concat(ctx0, h_in, h_br, 1);
+
+        res->t_bridge_in_tok = cparams.bridge_tok;
+        res->t_bridge_in_h   = cparams.bridge_h;
+    } else if (ubatch.token) {
         tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
     cb(tok_embd, "mtp_tok_embd", il);
-
-    ggml_tensor * h = inp->h;
 
     res->add_input(std::move(inp));
 
