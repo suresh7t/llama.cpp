@@ -1960,8 +1960,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
 
     // the bridge is for one ubatch; a graph that could not read it computed the placeholder rows
-    if (cparams.bridge_rows > 0 && res->t_bridge_in_tok == nullptr) {
-        if (getenv("LLAMA_BRIDGE_DEBUG")) {
+    if (LLAMA_UNLIKELY(cparams.bridge_rows > 0 && res->t_bridge_in_tok == nullptr)) {
+        static const bool dbg = getenv("LLAMA_BRIDGE_DEBUG") != nullptr;
+        if (LLAMA_UNLIKELY(dbg)) {
             fprintf(stderr, "bridge: the graph did not read the bridge (n_tokens %u at pos %d, outputs %d%d, rows %d from %d, token %d, n_seqs %u n_seq_tokens %u)\n",
                     ubatch.n_tokens, ubatch.pos[0], ubatch.output[0], ubatch.n_tokens > 1 ? ubatch.output[1] : -1,
                     cparams.bridge_rows, cparams.bridge_row0, ubatch.token != nullptr, ubatch.n_seqs, ubatch.n_seq_tokens);
@@ -5373,7 +5374,7 @@ bool llama_context::bridge_prepare(llama_context * src, int32_t dst_row, int32_t
     cparams.bridge_rows = 0;
     const llm_graph_result * res_src = src->gf_res_prev_active;
     static const bool dbg = getenv("LLAMA_BRIDGE_DEBUG") != nullptr;
-    if (dbg) {
+    if (LLAMA_UNLIKELY(dbg)) {
         static int n_dbg = 0;
         if (n_dbg++ < 3) {
             const ggml_tensor * t = res_src ? res_src->t_bridge_h : nullptr;

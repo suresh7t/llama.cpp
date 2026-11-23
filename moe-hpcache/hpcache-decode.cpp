@@ -29,7 +29,7 @@ static bool trace_enabled() {
 
 #define HPCACHE_TRACE(...) \
     do { \
-        if (trace_enabled()) { \
+        if (HPCACHE_UNLIKELY(trace_enabled())) { \
             fprintf(stderr, "hpcache: " __VA_ARGS__); \
             fputc('\n', stderr); \
             fflush(stderr); \
@@ -408,7 +408,7 @@ bool hpcache_decoder::attach_arena(layer & l) {
 
 hpcache_decoder::~hpcache_decoder() {
 #ifdef HPCACHE_EVENT_LOG
-    if (steps_on) {
+    if (HPCACHE_UNLIKELY(steps_on)) {
         metrics.offset(HPC_LEAD, steps_off_lead_0, steps_off_lead, steps_host_0, steps_host_1);
         metrics.offset(HPC_G2, steps_off_g2_0, steps_off_g2, steps_host_0, steps_host_1);
         metrics.close();
@@ -788,7 +788,7 @@ hpcache_decoder::cpu_graph * hpcache_decoder::gpu2_graph_for(layer & l, int m) {
         custom_set_stream(last);
     }
 #ifdef HPCACHE_EVENT_LOG
-    if (steps_on) {
+    if (HPCACHE_UNLIKELY(steps_on)) {
         // a stamp before the first op, one after the experts and one after the last op, on the stream of this card
         auto stamp_op = [&](int field, ggml_tensor * after) {
             op_ctx sc = {};
@@ -2250,7 +2250,7 @@ ggml_tensor * hpcache_decoder::build_layer(const llama_moe_layer_request & req) 
         return t;
     };
     auto finish = [&](ggml_tensor * gpu_last, ggml_tensor * result) {
-        if (steps_on) {
+        if (HPCACHE_UNLIKELY(steps_on)) {
             // the wait takes the stamp as its second source, so that it is queued after the first card's experts
             merged->src[1] = stamp_op(HPE_OWN_EXPERTS_STOP, gpu_last != nullptr ? gpu_last : pub);
             ggml_build_forward_expand(req.gf, result);
@@ -2268,7 +2268,7 @@ ggml_tensor * hpcache_decoder::build_layer(const llama_moe_layer_request & req) 
     // The attention and the router are in the graph before the provider is called, so the two stamps of the dense steps
     // go into the node list by hand: one after the last node of the previous layer, one before the router.
     // The records are those of the previous layer, the sequence number has not moved yet.
-    if (steps_on) {
+    if (HPCACHE_UNLIKELY(steps_on)) {
         char name_last[GGML_MAX_NAME];
         char name_route[GGML_MAX_NAME];
         snprintf(name_last, sizeof(name_last), "l_last-%d", req.il - 1);
@@ -3183,7 +3183,7 @@ void hpcache_decoder::arm() {
         return;
     }
 #ifdef HPCACHE_EVENT_LOG
-    if (steps_on && ring_main == nullptr) {
+    if (HPCACHE_UNLIKELY(steps_on && ring_main == nullptr)) {
         steps_start();
     }
 #endif
@@ -3207,7 +3207,7 @@ void hpcache_decoder::arm() {
     }
     // no worker is running yet and no kernel of the graph spins, so the probe kernels cannot meet a runtime lock
 #ifdef HPCACHE_EVENT_LOG
-    if (steps_on && !steps_calibrated) {
+    if (HPCACHE_UNLIKELY(steps_on && !steps_calibrated)) {
         steps_calibrate();
     }
 #endif
@@ -3516,14 +3516,14 @@ void hpcache_decoder::end() {
     }
     // the second calibration, for the drift of the clocks; it takes close to 100 ms, so it runs once
 #ifdef HPCACHE_EVENT_LOG
-    if (steps_on && steps_calibrated && steps_host_1 == steps_host_0 && n_decode.load() >= 40) {
+    if (HPCACHE_UNLIKELY(steps_on && steps_calibrated && steps_host_1 == steps_host_0 && n_decode.load() >= 40)) {
         steps_calibrate();
     }
 #endif
 
     // HPCACHE_STATS_EVERY=N: one line per N decode steps with the window averages
     static const int stats_every = getenv("HPCACHE_STATS_EVERY") ? atoi(getenv("HPCACHE_STATS_EVERY")) : 0;
-    if (stats_every > 0 && n_decode.load() % stats_every == 0 && n_decode.load() > 0) {
+    if (HPCACHE_UNLIKELY(stats_every > 0 && n_decode.load() % stats_every == 0 && n_decode.load() > 0)) {
         static int64_t last_dec = 0, last_dus = 0, last_srv = 0, last_sus = 0, last_rt = 0, last_hit = 0, last_sw = 0, last_swus = 0;
         const int64_t dd = n_decode.load() - last_dec, ds = n_serve.load() - last_srv;
         const int64_t rt = n_routed.load() - last_rt;

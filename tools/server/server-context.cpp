@@ -47,6 +47,34 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// LLAMA_HOST_TIMING=1: host time per target decode of the speculative loop, printed at exit (diagnostic)
+namespace {
+struct server_host_timing {
+    const bool on = getenv("LLAMA_HOST_TIMING") != nullptr;
+    int64_t decode = 0, process = 0, sample = 0, draft = 0, gap = 0, n = 0, last_end = 0;
+    // per round (one target decode): the time of each part, medians printed at exit
+    std::vector<int64_t> v_decode, v_gap, v_process, v_sample, v_draft;
+    void end_round() {
+        if (!COMMON_UNLIKELY(on)) { return; }
+        v_decode.push_back(decode); v_gap.push_back(gap); v_process.push_back(process); v_sample.push_back(sample); v_draft.push_back(draft);
+        decode = process = sample = draft = gap = 0;
+    }
+    static double p50(std::vector<int64_t> v) {
+        if (v.empty()) { return 0.0; }
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2] / 1000.0;
+    }
+    ~server_host_timing() {
+        if (COMMON_UNLIKELY(on) && !v_gap.empty()) {
+            fprintf(stderr, "server host timing, median per target decode (%zu): decode call %.2f ms, gap between decodes %.2f ms "
+                    "(of it: spec process %.2f, verify sampling %.2f, spec draft %.2f)\n", v_gap.size(),
+                    p50(v_decode), p50(v_gap), p50(v_process), p50(v_sample), p50(v_draft));
+        }
+    }
+};
+server_host_timing g_host_timing;
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -3934,7 +3962,11 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                const int64_t t_d0 = COMMON_UNLIKELY(g_host_timing.on) ? ggml_time_us() : 0;
                 common_speculative_draft(spec.get());
+                if (COMMON_UNLIKELY(g_host_timing.on)) {
+                    g_host_timing.draft += ggml_time_us() - t_d0;
+                }
             });
         }
 
@@ -4693,7 +4725,17 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            const int64_t t_dec0 = COMMON_UNLIKELY(g_host_timing.on) ? ggml_time_us() : 0;
+            if (COMMON_UNLIKELY(g_host_timing.on) && g_host_timing.last_end > 0) {
+                g_host_timing.gap += t_dec0 - g_host_timing.last_end;
+                g_host_timing.end_round();
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (COMMON_UNLIKELY(g_host_timing.on)) {
+                g_host_timing.last_end = ggml_time_us();
+                g_host_timing.decode   = g_host_timing.last_end - t_dec0;
+                g_host_timing.n++;
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4758,7 +4800,11 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                const int64_t t_p0 = COMMON_UNLIKELY(g_host_timing.on) ? ggml_time_us() : 0;
                 ok = common_speculative_process(spec.get(), batch.view);
+                if (COMMON_UNLIKELY(g_host_timing.on)) {
+                    g_host_timing.process += ggml_time_us() - t_p0;
+                }
             });
 
             if (!ok) {
@@ -4954,7 +5000,11 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
+                    const int64_t t_s0 = COMMON_UNLIKELY(g_host_timing.on) ? ggml_time_us() : 0;
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    if (COMMON_UNLIKELY(g_host_timing.on)) {
+                        g_host_timing.sample += ggml_time_us() - t_s0;
+                    }
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);

@@ -38,6 +38,13 @@
 
 #define COMMON_RECURSIVE_LIMIT 128
 
+// branch hint for cold paths (diagnostics, logging); C++17, so no [[unlikely]]
+#if defined(__GNUC__) || defined(__clang__)
+#define COMMON_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define COMMON_UNLIKELY(x) (x)
+#endif
+
 #define COM_DBG(fmt, ...) LOG_DBG("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_TRC(fmt, ...) LOG_TRC("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_INF(fmt, ...) LOG_INF("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
