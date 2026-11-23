@@ -15,6 +15,17 @@ static std::atomic<int64_t> g_m_runs{0}, g_m_groups{0}, g_m_pairs{0}, g_m_bytes{
 // the time the threads spend waiting at the barriers after the gate/up and the down phase, summed over threads, ns
 static std::atomic<int64_t> g_m_wait_gu{0}, g_m_wait_dn{0};
 static std::atomic<int64_t> g_ph[8];
+#ifndef HPCACHE_UNLIKELY
+#if defined(__GNUC__) || defined(__clang__)
+#define HPCACHE_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define HPCACHE_UNLIKELY(x) (x)
+#endif
+#endif
+// tokens per CPU expert (HPCACHE_PHASES or HPCACHE_STATS_EVERY): g_tok_hist[k] = experts computed for k tokens (8 = 8 or more),
+// single-token calls (run) count as 1; g_tok_multi = the experts of those that went through the multi-token rows
+static const bool g_cnt = g_tm || getenv("HPCACHE_STATS_EVERY") != nullptr;
+static std::atomic<int64_t> g_tok_hist[9], g_tok_multi{0}, g_tok_calls[33];
 static inline int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -74,6 +85,28 @@ hpcache_cpu_pool::~hpcache_cpu_pool() {
                 g_m_gu.load() / 1e3 / n, g_m_q.load() / 1e3 / n, g_m_dn.load() / 1e3 / n, g_m_red.load() / 1e3 / n,
                 g_m_wait_gu.load() / 1e3 / n / n_threads, g_m_wait_dn.load() / 1e3 / n / n_threads,
                 double(g_m_bytes.load()) / double(g_m_gu.load() + g_m_dn.load()), double(g_m_gu.load() + g_m_dn.load()) / 1e3 / double(g_m_groups.load()));
+    }
+    if (HPCACHE_UNLIKELY(g_cnt)) {
+        int64_t n = 0, pairs = 0;
+        for (int k = 1; k <= 8; ++k) {
+            n += g_tok_hist[k].load();
+            pairs += int64_t(k) * g_tok_hist[k].load();
+        }
+        if (n > 0) {
+            fprintf(stderr, "hpcache cpu pool, tokens per CPU expert: %lld experts, %.3f tokens each; 1: %.1f%% 2: %.1f%% 3: %.1f%% 4: %.1f%% "
+                    "5-7: %.1f%% 8+: %.1f%%; multi-token rows %lld experts (%s)\n", (long long) n, double(pairs) / double(n),
+                    100.0 * g_tok_hist[1].load() / n, 100.0 * g_tok_hist[2].load() / n, 100.0 * g_tok_hist[3].load() / n,
+                    100.0 * g_tok_hist[4].load() / n,
+                    100.0 * (g_tok_hist[5].load() + g_tok_hist[6].load() + g_tok_hist[7].load()) / n, 100.0 * g_tok_hist[8].load() / n,
+                    (long long) g_tok_multi.load(), hpcache_iq512_dot(GGML_TYPE_IQ3_XXS) != nullptr ? "AVX-512 on" : "off");
+            fprintf(stderr, "hpcache cpu pool, calls by tokens:");
+            for (int k = 1; k <= 32; ++k) {
+                if (g_tok_calls[k].load() > 0) {
+                    fprintf(stderr, " %d: %lld", k, (long long) g_tok_calls[k].load());
+                }
+            }
+            fprintf(stderr, "\n");
+        }
     }
     quit.store(true);
     wake.notify();
@@ -363,6 +396,18 @@ bool hpcache_cpu_pool::describe(hpcache_expert_desc & d, ggml_type gate, ggml_ty
         }
 #endif
     }
+    // the multi-token rows take the q8_K activations that ggml's dot of these types takes
+    if (get_traits(gate)->vec_dot_type == GGML_TYPE_Q8_K && get_traits(up)->vec_dot_type == GGML_TYPE_Q8_K) {
+        d.gate_multi = hpcache_iq512_dot(gate);
+        d.up_multi   = hpcache_iq512_dot(up);
+        if (d.gate_multi == nullptr || d.up_multi == nullptr) {
+            d.gate_multi = d.up_multi = nullptr;
+        }
+        // one token: faster than ggml's AVX2 dot for the IQ2 types (single thread, i7-11700F: 0.17-0.18 against 0.19-0.21 us
+        // a row), level for IQ3_S and slower for IQ3_XXS (0.26 against 0.22), so only when gate and up are both IQ2
+        const auto iq2 = [](ggml_type t) { return t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S; };
+        d.multi_one = d.gate_multi != nullptr && iq2(gate) && iq2(up) && getenv("HPCACHE_NO_IQ512_ONE") == nullptr;
+    }
     return true;
 }
 
@@ -462,8 +507,15 @@ void hpcache_cpu_pool::execute(task & t, int ith) {
             prefetch_row(gp + 2 * d.gate_row, d.gate_row);
             prefetch_row(up + 2 * d.up_row, d.up_row);
             float g = 0.0f, u = 0.0f;
-            d.gate_dot((int) d.n_embd, &g, 0, gp, 0, t.xq_gate, 0, 1);
-            d.up_dot((int) d.n_embd, &u, 0, up, 0, t.xq_up, 0, 1);
+            if (d.multi_one) {
+                const void * ag = t.xq_gate;
+                const void * au = t.xq_up;
+                d.gate_multi((int) d.n_embd, gp, &ag, 1, &g);
+                d.up_multi((int) d.n_embd, up, &au, 1, &u);
+            } else {
+                d.gate_dot((int) d.n_embd, &g, 0, gp, 0, t.xq_gate, 0, 1);
+                d.up_dot((int) d.n_embd, &u, 0, up, 0, t.xq_up, 0, 1);
+            }
             float a;
             if (d.clamp > 1e-6f) {
                 a = std::min(silu(g), d.clamp) * std::max(-d.clamp, std::min(u, d.clamp));
@@ -584,6 +636,32 @@ void hpcache_cpu_pool::execute_multi(task & t, int ith) {
         const int     p1   = t.g_first[g + 1];
         const char * gp = d.gate + e * d.gate_exp + size_t(row0) * d.gate_row;
         const char * up = d.up   + e * d.up_exp   + size_t(row0) * d.up_row;
+        // an expert of several tokens: its rows are decoded once for all of them (hpcache-iq512.h)
+        const int np = p1 - p0;
+        if (d.gate_multi != nullptr && (np >= 2 || d.multi_one)) {
+            const void * ag[32];
+            const void * au[32];
+            for (int p = p0; p < p1; ++p) {
+                ag[p - p0] = t.xq_gate + size_t(t.p_tok[p]) * d.gate_xq_bytes;
+                au[p - p0] = t.xq_up   + size_t(t.p_tok[p]) * d.up_xq_bytes;
+            }
+            for (int64_t row = row0; row < row1; ++row, gp += d.gate_row, up += d.up_row) {
+                float gv[32], uv[32];
+                d.gate_multi((int) d.n_embd, gp, ag, np, gv);
+                d.up_multi((int) d.n_embd, up, au, np, uv);
+                for (int p = p0; p < p1; ++p) {
+                    const float g = gv[p - p0], u = uv[p - p0];
+                    float a;
+                    if (d.clamp > 1e-6f) {
+                        a = std::min(silu(g), d.clamp) * std::max(-d.clamp, std::min(u, d.clamp));
+                    } else {
+                        a = silu(g) * u;
+                    }
+                    t.act[int64_t(p) * n_ff + row] = a;
+                }
+            }
+            continue;
+        }
         for (int64_t row = row0; row < row1; ++row, gp += d.gate_row, up += d.up_row) {
             prefetch_row(gp + 2 * d.gate_row, d.gate_row);
             prefetch_row(up + 2 * d.up_row, d.up_row);
@@ -696,6 +774,17 @@ void hpcache_cpu_pool::run_multi(const hpcache_expert_desc & d, const float * x,
         d.up_quant(x + int64_t(tk) * d.n_embd, xq_up.data() + size_t(tk) * d.up_xq_bytes, d.n_embd);
     }
 
+    if (HPCACHE_UNLIKELY(g_cnt)) {
+        g_tok_calls[std::min(n_tok, 32)]++;
+        for (int g = 0; g < n_groups; ++g) {
+            const int k = g_first[g + 1] - g_first[g];
+            g_tok_hist[std::min(k, 8)]++;
+            if (d.gate_multi != nullptr && (k >= 2 || d.multi_one)) {
+                g_tok_multi++;
+            }
+        }
+    }
+
     task t;
     t.d        = &d;
     t.ids      = ids;
@@ -756,6 +845,13 @@ void hpcache_cpu_pool::run(const hpcache_expert_desc & d, const float * x, const
 
     d.gate_quant(x, xq_gate.data(), d.n_embd);
     d.up_quant(x, xq_up.data(), d.n_embd);
+    if (HPCACHE_UNLIKELY(g_cnt)) {
+        g_tok_calls[1]++;
+        g_tok_hist[1] += m;
+        if (d.multi_one) {
+            g_tok_multi += m;
+        }
+    }
 
     task t;
     t.d   = &d;

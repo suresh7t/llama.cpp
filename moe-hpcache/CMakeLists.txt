@@ -36,6 +36,8 @@ if (GGML_CUDA)
             hpcache-cuda.h
             hpcache-cpu.cpp
             hpcache-cpu.h
+            hpcache-iq512.cpp
+            hpcache-iq512.h
             hpcache-decode.cpp
             hpcache-decode.h
             hpcache-draft-head.cpp
@@ -61,6 +63,11 @@ if (HPCACHE_WITH_CUDA)
     # the driver API for the virtual memory of the expert pool (cuMemAddressReserve, cuMemCreate, cuMemMap), as ggml-cuda's pool
     target_link_libraries(${TARGET} PRIVATE CUDA::cuda_driver)
     target_compile_definitions(${TARGET} PRIVATE HPCACHE_CUDA)
+    # the multi-token i-quant rows are AVX-512 code, called only after a CPUID check (MSVC takes the intrinsics without flags)
+    if (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+        set_source_files_properties(hpcache-iq512.cpp PROPERTIES COMPILE_OPTIONS
+            "-mavx2;-mfma;-mf16c;-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vpopcntdq")
+    endif()
     # benchmark event log, see hpcache-metrics.h; off unless asked for, the stamps and the logger are not compiled
     option(HPCACHE_EVENT_LOG "moe-hpcache: build the event log for benchmarks" OFF)
     if (HPCACHE_EVENT_LOG)

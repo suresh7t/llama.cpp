@@ -35,7 +35,8 @@ struct hpcache_pool_options {
     size_t      headroom_bytes = SIZE_MAX;          // left free on top of that so that the OS does not page idle weights out; SIZE_MAX: min(1.5 GiB, a tenth of the card)
     size_t      plan_bytes    = 0;                 // plan budget, the pool may exceed it by 10%
     int         n_layers      = 0;                 // MoE layers, to split an unranked pool evenly
-    int         max_tokens    = 8;                 // most tokens of one decode window (sequences decoded together)
+    int         max_tokens    = 32;                // most tokens of one call: decode windows and short prompt batches (the CPU
+                                                   // pool decodes an expert once for its tokens, hpcache-iq512.h); larger batches go to ggml
     std::string profile;                           // Strata expert profile, ranked (layer, expert) pairs
     bool        cpu_kernel    = true;              // own expert kernel, false: a ggml graph per layer
     bool        prefault      = true;              // read all expert pages once at load, so decode never waits on the disk

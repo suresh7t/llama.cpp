@@ -2078,6 +2078,48 @@ std::unique_ptr<hpcache_decoder::layer> hpcache_decoder::make_layer(const llama_
             snprintf(buf, sizeof(buf), "bench gate dot: %.3f us/row, %.2f GB/s of weights (%zu B rows) %g", us / reps,
                     double(d.gate_row) * reps / us / 1e3, d.gate_row, s);
             log(GGML_LOG_LEVEL_INFO, buf);
+            if (d.gate_multi != nullptr) {
+                // the multi-token rows against the stock dot of each token, and their speed per row and token count
+                std::vector<uint8_t> xm(d.gate_xq_bytes * 4);
+                const void * acts[4];
+                for (int tk = 0; tk < 4; ++tk) {
+                    for (size_t q = 0; q < xf.size(); ++q) {
+                        xf[q] = sinf(float(q) * (0.37f + 0.11f * tk) + tk) * 2.0f;
+                    }
+                    d.gate_quant(xf.data(), xm.data() + size_t(tk) * d.gate_xq_bytes, d.n_embd);
+                    acts[tk] = xm.data() + size_t(tk) * d.gate_xq_bytes;
+                }
+                const auto * stock = get_traits(l->t_gate->type);
+                int differ = 0;
+                double worst = 0.0;
+                for (int nt = 1; nt <= 4; ++nt) {
+                    for (int row = 0; row < 64; ++row) {
+                        float res[4];
+                        d.gate_multi((int) d.n_embd, d.gate + size_t(row) * d.gate_row, acts, nt, res);
+                        for (int tk = 0; tk < nt; ++tk) {
+                            float b = 0;
+                            stock->vec_dot((int) d.n_embd, &b, 0, d.gate + size_t(row) * d.gate_row, 0, acts[tk], 0, 1);
+                            differ += res[tk] != b;
+                            worst = std::max(worst, (double) fabsf(res[tk] - b) / (fabsf(b) + 1e-3f));
+                        }
+                    }
+                }
+                char mb[300];
+                int off = snprintf(mb, sizeof(mb), "bench gate multi-token rows vs stock: %d of 640 differ, worst relative %g; us/row by tokens:",
+                        differ, worst);
+                for (int nt : { 1, 2, 4 }) {
+                    float res[4];
+                    const int mreps = reps / nt;
+                    const auto m0 = std::chrono::steady_clock::now();
+                    for (int r = 0; r < mreps; ++r) {
+                        d.gate_multi((int) d.n_embd, d.gate + (size_t(r) & 7) * d.gate_row, acts, nt, res);
+                        s += res[0];
+                    }
+                    const double mus = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - m0).count();
+                    off += snprintf(mb + off, sizeof(mb) - off, " %d: %.3f (stock %.3f)", nt, mus / mreps, nt * us / reps);
+                }
+                log(GGML_LOG_LEVEL_INFO, mb);
+            }
             d.down_quant(xf.data(), xq.data(), d.n_ff);
             t0 = std::chrono::steady_clock::now();
             for (int r = 0; r < reps; ++r) {
