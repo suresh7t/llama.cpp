@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 
+#include "hpcache-iq512.h"
 #include "hpcache-sync.h"
 
 #include <atomic>
@@ -28,6 +29,9 @@ struct hpcache_expert_desc {
     ggml_from_float_t up_quant   = nullptr;
     ggml_from_float_t down_quant = nullptr;
     size_t gate_xq_bytes = 0, up_xq_bytes = 0, down_xq_bytes = 0;   // bytes of the quantized activation rows
+    hpcache_multi_dot_t gate_multi = nullptr;        // several tokens of one expert at once (hpcache-iq512.h), nullptr: per token
+    hpcache_multi_dot_t up_multi   = nullptr;
+    bool                multi_one  = false;          // the multi-token rows for one token too (faster than ggml's dot for IQ2_*)
 };
 
 typedef const ggml_type_traits_cpu * (*hpcache_get_traits_fn)(ggml_type);
