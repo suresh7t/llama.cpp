@@ -2168,8 +2168,20 @@ std::unique_ptr<hpcache_decoder::layer> hpcache_decoder::make_layer(const llama_
 static void publish_cb(ggml_tensor * dst, int, int, void * userdata);
 static void remap_ids_cb(ggml_tensor * dst, int, int, void * userdata);
 static void remap_w_cb(ggml_tensor * dst, int, int, void * userdata);
-static void union_ids_cb(ggml_tensor * dst, int, int, void * userdata);
-static void union_w_cb(ggml_tensor * dst, int, int, void * userdata);
+static void union_cb(ggml_tensor * dst, int, int, void * userdata);
+static void join_union_cb(ggml_tensor * dst, int, int, void * userdata);
+
+// views of a union op's output [n_u, n_tok, 2] (union_cb): the ids plane as I32 [n_u, n_tok] for ggml_mul_mat_id (same 4-byte
+// elements, the view only relabels them), the weights plane as F32 [1, n_u, n_tok]
+static ggml_tensor * union_ids_view(ggml_context * ctx, ggml_tensor * u) {
+    ggml_tensor * v = ggml_view_2d(ctx, u, u->ne[0], u->ne[1], u->nb[1], 0);
+    v->type = GGML_TYPE_I32;
+    return v;
+}
+
+static ggml_tensor * union_w_view(ggml_context * ctx, ggml_tensor * u) {
+    return ggml_view_3d(ctx, u, 1, u->ne[0], u->ne[1], sizeof(float), u->nb[1], u->nb[2]);
+}
 static void pcie_stage_cb(ggml_tensor * dst, int, int, void * userdata);
 static void pcie_join_cb(ggml_tensor * dst, int, int, void * userdata);
 static void pcie_ids_cb(ggml_tensor * dst, int, int, void * userdata);
@@ -2408,23 +2420,21 @@ ggml_tensor * hpcache_decoder::build_layer(const llama_moe_layer_request & req) 
             // the pool experts of the window, each in one column for all the tokens that route to it
             const int n_u = std::min(k * n_tok, l->n_slots);
             ggml_tensor * u_src[4] = { req.selected_experts, req.weights, pub, stg_w };
-            ggml_tensor * u_ids = ggml_custom_4d(req.ctx, GGML_TYPE_I32, n_u, n_tok, 1, 1, u_src, stg_w != nullptr ? 4 : 3, union_ids_cb, 1, ud);
-            custom_set_stream(u_ids);
-            ggml_tensor * u_w = ggml_custom_4d(req.ctx, GGML_TYPE_F32, 1, n_u, n_tok, 1, u_src, 3, union_w_cb, 1, ud);
-            custom_set_stream(u_w);
+            ggml_tensor * u_all = ggml_custom_4d(req.ctx, GGML_TYPE_F32, n_u, n_tok, 2, 1, u_src, stg_w != nullptr ? 4 : 3, union_cb, 1, ud);
+            custom_set_stream(u_all);
+            ggml_tensor * u_ids = union_ids_view(req.ctx, u_all);
+            ggml_tensor * u_w   = union_w_view(req.ctx, u_all);
             ggml_tensor * all = build_experts_window(req.ctx, l->p_gate_up, l->p_gate, l->p_up, l->p_down, x3, u_ids, u_w,
                     n_embd, n_u, n_tok, req.swiglu_clamp);
             if (use_win_pcie) {
-                // the staged experts: the staging slots are already one per expert of the window
-                ggml_tensor * jsrc[2] = { stg_w, all };
-                ggml_tensor * stj = ggml_custom_4d(req.ctx, GGML_TYPE_F32, 1, 1, 1, 1, jsrc, 2, pcie_join_cb, 1, ud_win);
-                custom_set_stream(stj);
+                // the staged experts: the staging slots are already one per expert of the window. The join waits for the staging
+                // stream (which writes the stage table) and then lays out the staged union in the same op
                 const int n_s = l->win_cap;
-                ggml_tensor * s_src[3] = { req.selected_experts, req.weights, stj };
-                ggml_tensor * s_ids = ggml_custom_4d(req.ctx, GGML_TYPE_I32, n_s, n_tok, 1, 1, s_src, 3, union_ids_cb, 1, ud_stg);
-                custom_set_stream(s_ids);
-                ggml_tensor * s_w = ggml_custom_4d(req.ctx, GGML_TYPE_F32, 1, n_s, n_tok, 1, s_src, 3, union_w_cb, 1, ud_stg);
-                custom_set_stream(s_w);
+                ggml_tensor * jsrc[4] = { req.selected_experts, req.weights, stg_w, all };
+                ggml_tensor * s_all = ggml_custom_4d(req.ctx, GGML_TYPE_F32, n_s, n_tok, 2, 1, jsrc, 4, join_union_cb, 1, ud_stg);
+                custom_set_stream(s_all);
+                ggml_tensor * s_ids = union_ids_view(req.ctx, s_all);
+                ggml_tensor * s_w   = union_w_view(req.ctx, s_all);
                 ggml_tensor * pall = build_experts_window(req.ctx, l->a_gate_up, l->a_gate, l->a_up, l->a_down, x3, s_ids, s_w,
                         n_embd, n_s, n_tok, req.swiglu_clamp);
                 all = ggml_add(req.ctx, all, pall);
@@ -2532,23 +2542,29 @@ static void remap_ids_cb(ggml_tensor * dst, int, int, void * userdata) {
             (int) dst->ne[0], c->miss_id, (int32_t *) dst->data);
 }
 
-// the union layout of a window (build_experts_window): src[0] the ids [k, n_tok], src[1] the router weights [1, k, n_tok]
-static void union_ids_cb(ggml_tensor * dst, int, int, void * userdata) {
-    auto * c = static_cast<hpcache_decoder::op_ctx *>(userdata);
+// The union layout of a window (build_experts_window) in one op: src[0] the ids [k, n_tok], src[1] the router weights [1, k, n_tok];
+// dst [n_u, n_tok, 2] F32, plane 0 the expert ids (int32 bits, union_ids_view), plane 1 their weights (union_w_view).
+static void union_launch(ggml_tensor * dst, const hpcache_decoder::op_ctx * c) {
     const ggml_tensor * ids = dst->src[0];
     const ggml_tensor * w   = dst->src[1];
+    const int n_u   = (int) dst->ne[0];
+    const int n_tok = (int) dst->ne[1];
     hpcache_cuda_window_union(custom_get_stream(dst), (const int32_t *) ids->data, (int) (ids->nb[1] / sizeof(int32_t)),
             (const float *) w->data, (int) (w->nb[2] / sizeof(float)), (int) ids->ne[1], (int) ids->ne[0], c->table, c->n_expert,
-            (int) dst->ne[0], (int32_t *) dst->data, nullptr);
+            n_u, (int32_t *) dst->data, (float *) dst->data + size_t(n_u) * n_tok);
 }
 
-static void union_w_cb(ggml_tensor * dst, int, int, void * userdata) {
-    auto * c = static_cast<hpcache_decoder::op_ctx *>(userdata);
-    const ggml_tensor * ids = dst->src[0];
-    const ggml_tensor * w   = dst->src[1];
-    hpcache_cuda_window_union(custom_get_stream(dst), (const int32_t *) ids->data, (int) (ids->nb[1] / sizeof(int32_t)),
-            (const float *) w->data, (int) (w->nb[2] / sizeof(float)), (int) ids->ne[1], (int) ids->ne[0], c->table, c->n_expert,
-            (int) dst->ne[1], nullptr, (float *) dst->data);
+static void union_cb(ggml_tensor * dst, int, int, void * userdata) {
+    union_launch(dst, static_cast<hpcache_decoder::op_ctx *>(userdata));
+}
+
+// the staged experts of a window: wait for the staging stream (it writes the stage table), then the union over the stage table
+static void join_union_cb(ggml_tensor * dst, int, int, void * userdata) {
+    static const bool side = getenv("HPCACHE_PCIE_SIDE") == nullptr || atoi(getenv("HPCACHE_PCIE_SIDE")) != 0;
+    if (side) {
+        hpcache_cuda_pcie_stage_join(custom_get_stream(dst));
+    }
+    union_launch(dst, static_cast<hpcache_decoder::op_ctx *>(userdata));
 }
 
 static void remap_w_cb(ggml_tensor * dst, int, int, void * userdata) {
