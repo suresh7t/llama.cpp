@@ -1199,6 +1199,10 @@ struct llm_graph_context {
     const llama_hadamard * hdmd;
     const llama_moe_provider_api * moe_provider;
 
+    // set by a model right before build_moe_ffn: work of the layer that does not depend on the routed experts
+    // (the shared expert), built but not yet expanded, see llama_moe_layer_request::overlap
+    mutable ggml_tensor * moe_overlap = nullptr;
+
     ggml_tensor * layer_inp_dev;
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;

@@ -2230,6 +2230,14 @@ ggml_tensor * hpcache_decoder::build_layer(const llama_moe_layer_request & req) 
     ggml_tensor * merged = ggml_custom_4d(req.ctx, GGML_TYPE_F32, n_embd, req.n_tokens, 1, 1, wait_src, 1, wait_merge_cb, 1, ud);
     custom_set_stream(merged);
 
+    // the work of the layer that does not need the routed experts (the shared expert) is a source of the wait: the graph
+    // places it after the GPU's own experts and right before the wait, so the GPU computes it while the CPU works.
+    // src[1] is the event log's stamp (finish). HPCACHE_OVERLAP=0 leaves it after the MoE, as the core builds it
+    static const bool overlap_on = [] { const char * e = getenv("HPCACHE_OVERLAP"); return e == nullptr || atoi(e) != 0; }();
+    if (overlap_on && req.overlap != nullptr) {
+        merged->src[2] = req.overlap;
+    }
+
 #ifdef HPCACHE_EVENT_LOG
     // event log: a stamp on the stream between the first card's own work and the wait, and one after the layer
     auto stamp_op = [&](int field, ggml_tensor * after) {
