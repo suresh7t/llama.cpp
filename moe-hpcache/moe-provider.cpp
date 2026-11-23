@@ -1,10 +1,12 @@
 #include "llama-moe-provider.h"
 #include "hpcache.h"
 #ifdef HPCACHE_CUDA
+#include "hpcache-cpu.h"
 #include "hpcache-decode.h"
 #include "hpcache-draft-head.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -30,54 +32,54 @@
 
 namespace {
 
-// Restrict the process to one logical processor per physical core, so that the CPU experts do
-// not hop between cores or share a core with an SMT sibling. cpu_list overrides the choice.
-std::string pin_process(const std::string & cpu_list, int n_cores_wanted) {
-#if defined(_WIN32)
-    DWORD_PTR mask = 0;
-    int count = 0;
-
+// The processors of the spinning CPU threads: cpu_list when given, otherwise the first logical processor of each of the last
+// n_wanted physical cores (core 0 takes most interrupts, the GPU driver's included). Empty when the topology is unknown.
+std::vector<int> pick_compute_cpus(const std::string & cpu_list, int n_wanted) {
+    std::vector<int> cpus;
     if (!cpu_list.empty()) {
         std::stringstream ss(cpu_list);
         std::string item;
         while (std::getline(ss, item, ',')) {
-            const int cpu = atoi(item.c_str());
-            if (cpu >= 0 && cpu < 64) {
-                mask |= DWORD_PTR(1) << cpu;
-                ++count;
-            }
+            cpus.push_back(atoi(item.c_str()));
         }
-    } else {
-        DWORD len = 0;
-        GetLogicalProcessorInformation(nullptr, &len);
-        std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> info(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
-        if (len == 0 || !GetLogicalProcessorInformation(info.data(), &len)) {
-            return "cannot read the processor topology";
+        return cpus;
+    }
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformation(nullptr, &len);
+    std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> info(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+    if (len == 0 || !GetLogicalProcessorInformation(info.data(), &len)) {
+        return cpus;
+    }
+    std::vector<int> first;   // first logical processor of each core
+    for (const auto & entry : info) {
+        if (entry.Relationship != RelationProcessorCore || entry.ProcessorMask == 0) {
+            continue;
         }
-        for (const auto & entry : info) {
-            if (entry.Relationship != RelationProcessorCore || entry.ProcessorMask == 0 || count >= n_cores_wanted) {
-                continue;
-            }
-            // the first logical processor of the core
-            mask |= entry.ProcessorMask & (~entry.ProcessorMask + 1);
-            ++count;
+        const unsigned long long low = entry.ProcessorMask & (~entry.ProcessorMask + 1);
+        int lp = 0;
+        while (lp < 63 && !(low & (1ull << lp))) {
+            ++lp;
         }
+        first.push_back(lp);
     }
-    if (mask == 0) {
-        return "no processors selected";
-    }
-    if (!SetProcessAffinityMask(GetCurrentProcess(), mask)) {
-        return "SetProcessAffinityMask failed";
-    }
-    return "pinned to " + std::to_string(count) + " cores, mask 0x" + [&] {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%llx", (unsigned long long) mask);
-        return std::string(buf);
-    }();
+    std::sort(first.begin(), first.end());
+    const int n = std::min<int>(n_wanted, (int) first.size());
+    cpus.assign(first.end() - n, first.end());
 #else
-    (void) cpu_list;
-    (void) n_cores_wanted;
-    return "";
+    (void) n_wanted;
+#endif
+    return cpus;
+}
+
+// Logical processors of the machine, 0 when unknown.
+int logical_cpus() {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (int) si.dwNumberOfProcessors;
+#else
+    return 0;
 #endif
 }
 
@@ -478,16 +480,21 @@ extern "C" MOE_HPCACHE_EXPORT const llama_moe_provider_api * llama_moe_provider_
         if (n_threads <= 0) {
             n_threads = 4;
         }
-        // The CPU pool threads spin on barriers: with one per core, the host thread, the driver and the copier have no core
-        // left and every layer stalls (23 ms instead of 0.2 ms per layer). Keep two cores free.
-        const int cores = physical_cores();
+        // The CPU pool threads spin on barriers, one per physical core (see pick_compute_cpus). The host thread, the driver and
+        // the copier must keep a processor: with SMT they run on the siblings of those cores (the process's default CPU sets
+        // leave the spinners' processors out), so every core can compute; without SMT two cores stay free. A spinner on every
+        // processor the others may use stalls every layer (23 ms instead of 0.2 ms).
+        const int cores   = physical_cores();
+        const bool smt    = cores > 0 && logical_cpus() > cores;
+        const int  cap    = smt ? cores : cores - 2;
         const char * cap_env = getenv("HPCACHE_MAX_THREADS");   // experiment: lift the cap
         if (cap_env != nullptr) {
             provider->log(GGML_LOG_LEVEL_INFO, std::string("HPCACHE_MAX_THREADS set, thread cap not applied: ") + std::to_string(n_threads));
-        } else if (cores > 3 && n_threads > cores - 2) {
+        } else if (cores > 3 && n_threads > cap) {
             provider->log(GGML_LOG_LEVEL_INFO, "CPU threads reduced from " + std::to_string(n_threads) + " to " +
-                    std::to_string(cores - 2) + ": " + std::to_string(cores) + " physical cores, two stay free for the host");
-            n_threads = cores - 2;
+                    std::to_string(cap) + ": " + std::to_string(cores) + " physical cores" +
+                    (smt ? ", one thread each" : ", two stay free for the host"));
+            n_threads = cap;
         }
         auto param = [&](const char * name) {
             const char * v = host->get_param != nullptr ? host->get_param(host->ctx, name) : nullptr;
@@ -634,8 +641,14 @@ extern "C" MOE_HPCACHE_EXPORT const llama_moe_provider_api * llama_moe_provider_
             pool.n_layers = atoi(param("moe_layers").c_str());
         }
         if (param("pin").empty() || atoi(param("pin").c_str()) != 0) {
-            // the CPU threads, the host thread of the graph and the driver, and the worker of the second card
-            const std::string result = pin_process(param("cpus"), n_threads + 2 + (pool.gpu2 ? 1 : 0));
+            // a processor of its own for each spinning CPU thread; the rest of the process stays off them
+            const std::vector<int> cpus = pick_compute_cpus(param("cpus"), n_threads);
+            std::string result;
+            if ((int) cpus.size() < n_threads) {
+                result = "not pinned: " + std::to_string(cpus.size()) + " processors for " + std::to_string(n_threads) + " threads";
+            } else if (!hpcache_reserve_compute_cpus(cpus, result)) {
+                result = "not pinned: " + result;
+            }
             if (!result.empty()) {
                 provider->log(GGML_LOG_LEVEL_INFO, "CPU affinity: " + result);
             }

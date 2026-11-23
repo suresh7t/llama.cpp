@@ -61,6 +61,97 @@ struct hpcache_cpu_pool::task {
     std::atomic<int> next_d{0};
 };
 
+// the processors reserved for the spinning threads, by pool thread index
+static std::vector<int> g_compute_cpus;
+
+#if defined(_WIN32)
+// CPU set id of each logical processor of group 0 (the CPU sets API names processors by id, not by index)
+static std::vector<ULONG> cpu_set_ids() {
+    std::vector<ULONG> ids;
+    ULONG len = 0;
+    GetSystemCpuSetInformation(nullptr, 0, &len, GetCurrentProcess(), 0);
+    if (len == 0) {
+        return ids;
+    }
+    std::vector<uint8_t> buf(len);
+    auto * info = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION *>(buf.data());
+    if (!GetSystemCpuSetInformation(info, len, &len, GetCurrentProcess(), 0)) {
+        return ids;
+    }
+    for (ULONG off = 0; off < len;) {
+        const auto * e = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION *>(buf.data() + off);
+        if (e->Type == CpuSetInformation && e->CpuSet.Group == 0) {
+            const int lp = e->CpuSet.LogicalProcessorIndex;
+            if (lp >= (int) ids.size()) {
+                ids.resize(size_t(lp) + 1, 0);
+            }
+            ids[lp] = e->CpuSet.Id;
+        }
+        off += e->Size;
+    }
+    return ids;
+}
+#endif
+
+bool hpcache_reserve_compute_cpus(const std::vector<int> & cpus, std::string & msg) {
+#if defined(_WIN32)
+    const std::vector<ULONG> ids = cpu_set_ids();
+    std::vector<bool> reserved(ids.size(), false);
+    for (const int c : cpus) {
+        if (c < 0 || c >= (int) ids.size() || c >= 64 || ids[c] == 0) {
+            msg = "processor " + std::to_string(c) + " is not available";
+            return false;
+        }
+        reserved[c] = true;
+    }
+    std::vector<ULONG> rest;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] != 0 && !reserved[i]) {
+            rest.push_back(ids[i]);
+        }
+    }
+    if (rest.empty()) {
+        msg = "no processor left for the other threads";
+        return false;
+    }
+    if (!SetProcessDefaultCpuSets(GetCurrentProcess(), rest.data(), (ULONG) rest.size())) {
+        msg = "SetProcessDefaultCpuSets failed";
+        return false;
+    }
+    g_compute_cpus = cpus;
+    msg = "CPU threads on processors";
+    for (const int c : cpus) {
+        msg += " " + std::to_string(c);
+    }
+    msg += "; the other threads on the remaining " + std::to_string(rest.size());
+    return true;
+#else
+    (void) cpus;
+    msg = "";
+    return false;
+#endif
+}
+
+int hpcache_pin_compute_thread(int ith) {
+#if defined(_WIN32)
+    if (ith < 0 || ith >= (int) g_compute_cpus.size()) {
+        return -1;
+    }
+    const int c = g_compute_cpus[ith];
+    static const std::vector<ULONG> ids = cpu_set_ids();
+    if (c < (int) ids.size() && ids[c] != 0) {
+        SetThreadSelectedCpuSets(GetCurrentThread(), &ids[c], 1);   // overrides the process default, which excludes c
+    }
+    if (SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << c) == 0) {
+        return -1;
+    }
+    return c;
+#else
+    (void) ith;
+    return -1;
+#endif
+}
+
 hpcache_cpu_pool::hpcache_cpu_pool(int n) : n_threads(std::max(1, n)) {
     for (int i = 1; i < n_threads; ++i) {
         threads.emplace_back([this, i] { worker(i); });
@@ -419,6 +510,7 @@ void hpcache_cpu_pool::set_active(bool a) {
 }
 
 void hpcache_cpu_pool::worker(int ith) {
+    hpcache_pin_compute_thread(ith);
     uint32_t seen = 0;
     uint32_t spins = 0;
 
