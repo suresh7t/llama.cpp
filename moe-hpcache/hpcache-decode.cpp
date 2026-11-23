@@ -3023,6 +3023,8 @@ void hpcache_decoder::serve(uint32_t seq) {
 // memory. A CUDA call from this thread can wait behind a launch that is blocked on a full queue, and that launch
 // waits for the GPU, which waits for this thread. The kernels are pushed to the device by the launching thread.
 void hpcache_decoder::follower() {
+    // thread 0 of the CPU pool: it calls run() and computes with the workers
+    hpcache_pin_compute_thread(0);
     uint32_t seen = 0;
 
     for (;;) {

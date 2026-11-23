@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <thread>
+#include <string>
 #include <vector>
 
 // One layer's routed experts: gate, up and down tensors in their file layout
@@ -35,6 +36,14 @@ struct hpcache_expert_desc {
 };
 
 typedef const ggml_type_traits_cpu * (*hpcache_get_traits_fn)(ggml_type);
+
+// The spinning CPU threads (pool thread ith; 0 is the caller of run(), the doorbell follower) each get a logical processor of
+// their own, cpus[ith], and every other thread of the process (the graph thread, the driver, the copier, ggml's threads) is
+// kept off those processors through the process's default CPU sets: it runs on the SMT siblings and the spare cores instead.
+// Returns false (and leaves the process as it is) when the CPU sets cannot be set; msg says what was done.
+bool hpcache_reserve_compute_cpus(const std::vector<int> & cpus, std::string & msg);
+// pins the calling thread to the processor of pool thread ith, -1 when none was reserved for it; returns the processor
+int hpcache_pin_compute_thread(int ith);
 
 // A small fork-join pool of spinning threads. The caller of run() is thread 0.
 // Threads park when the pool is not active.
