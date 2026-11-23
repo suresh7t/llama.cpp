@@ -2651,6 +2651,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             /*.n_tokens         =*/ (int32_t) n_tokens,
             /*.ffn_op           =*/ type_op == LLM_FFN_SILU ? LLAMA_MOE_FFN_SILU : LLAMA_MOE_FFN_OTHER,
             /*.swiglu_clamp     =*/ il >= 0 ? hparams.swiglu_clamp_exp[il] : 0.0f,
+            /*.overlap          =*/ moe_overlap,
         };
 
         ggml_tensor * moe_out = moe_provider->build_moe_layer(moe_provider->handle, &req);

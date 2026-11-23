@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define LLAMA_MOE_ABI_VERSION 2
+#define LLAMA_MOE_ABI_VERSION 3
 
 struct llama_model;
 
@@ -88,6 +88,11 @@ struct llama_moe_layer_request {
     int32_t n_tokens;
     enum llama_moe_ffn_op ffn_op;
     float   swiglu_clamp;           // clamp limit of the gate and up activations, 0 when unused
+
+    // NULL, or work of the layer that does not depend on the routed experts (the shared expert), not yet in the graph:
+    // a provider that waits for experts computed elsewhere can queue it before its wait; the core adds it to the
+    // MoE output afterwards in any case
+    struct ggml_tensor * overlap;
 };
 
 //
