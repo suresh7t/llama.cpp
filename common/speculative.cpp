@@ -2045,7 +2045,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t     f_idx[3]    = { 0, 1, 2 };
     common_batch f_batch;
     size_t      n_f_rounds = 0, n_f_unbridged = 0, n_f_mismatch = 0;
-    int64_t     t_f_hook_us = 0, t_f_draft_us = 0, t_f_process_us = 0;
+    int64_t     t_f_hook_us = 0, t_f_draft_us = 0, t_f_process_us = 0, t_f_tok_us = 0, t_f_rows_us = 0;
     size_t      n_f_process = 0, n_f_draft = 0;
 
     static void on_target_launched_cb(void * ud, int32_t n_tokens, llama_pos pos0, llama_seq_id seq_id) {
@@ -2070,14 +2070,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             f_batch.set_embd_state(f_idx[t], { pending_h[0].data(), 1, (size_t) n_embd });
         }
         llama_bridge_next(ctx_dft, ctx_tgt, 1, 2);
-        if (getenv("LLAMA_BRIDGE_DEBUG")) {
+        static const bool dbg = getenv("LLAMA_BRIDGE_DEBUG") != nullptr;
+        if (COMMON_UNLIKELY(dbg)) {
             fprintf(stderr, "fused hook: batch %d tokens at %d, dft n_batch %u n_ubatch %u\n", f_batch.size(), (int) pos0,
                     llama_n_batch(ctx_dft), llama_n_ubatch(ctx_dft));
         }
-        const int64_t t0 = ggml_time_us();
+        const int64_t t0 = COMMON_UNLIKELY(spec_timing()) ? ggml_time_us() : 0;
         const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, f_batch.get());
-        t_f_hook_us += ggml_time_us() - t0;
-        if (rc != 0 || !llama_bridge_ok(ctx_dft)) {
+        if (COMMON_UNLIKELY(spec_timing())) {
+            t_f_hook_us += ggml_time_us() - t0;
+        }
+        if (COMMON_UNLIKELY(rc != 0 || !llama_bridge_ok(ctx_dft))) {
             if (rc != 0) {
                 llama_bridge_ok(ctx_dft);
                 static int n_err = 0;
@@ -2195,11 +2198,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
+    // LLAMA_HOST_TIMING=1: host time of the MTP calls, printed at exit (diagnostic)
+    static bool spec_timing() {
+        static const bool on = getenv("LLAMA_HOST_TIMING") != nullptr;
+        return on;
+    }
+
     ~common_speculative_impl_draft_mtp() override {
-        fprintf(stderr, "MTP host time: process %.2f ms x %zu, draft %.2f ms x %zu, fused hook %.2f ms per call\n",
-                n_f_process ? t_f_process_us / 1000.0 / n_f_process : 0.0, n_f_process,
-                n_f_draft ? t_f_draft_us / 1000.0 / n_f_draft : 0.0, n_f_draft,
-                n_f_rounds ? t_f_hook_us / 1000.0 / n_f_rounds : 0.0);
+        if (COMMON_UNLIKELY(spec_timing())) {
+            fprintf(stderr, "MTP host time: process %.2f ms x %zu, draft %.2f ms x %zu, fused hook %.2f ms per call\n",
+                    n_f_process ? t_f_process_us / 1000.0 / n_f_process : 0.0, n_f_process,
+                    n_f_draft ? t_f_draft_us / 1000.0 / n_f_draft : 0.0, n_f_draft,
+                    n_f_rounds ? t_f_hook_us / 1000.0 / n_f_rounds : 0.0);
+            fprintf(stderr, "MTP host time in process(): bridge tokens %.2f ms, device h row %.2f ms (per process call)\n",
+                    n_f_process ? t_f_tok_us / 1000.0 / n_f_process : 0.0, n_f_process ? t_f_rows_us / 1000.0 / n_f_process : 0.0);
+        }
         if (fused) {
             llama_set_post_launch_cb(this->params.ctx_tgt, nullptr, nullptr);
             llama_set_bridge_src(this->params.ctx_tgt, false);
@@ -2246,10 +2259,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool process(const common_batch & batch_in) override {
-        const int64_t t_p0 = ggml_time_us();
+        const int64_t t_p0 = COMMON_UNLIKELY(spec_timing()) ? ggml_time_us() : 0;
         const bool r = process_impl(batch_in);
-        t_f_process_us += ggml_time_us() - t_p0;
-        n_f_process++;
+        if (COMMON_UNLIKELY(spec_timing())) {
+            t_f_process_us += ggml_time_us() - t_p0;
+            n_f_process++;
+        }
         return r;
     }
 
@@ -2292,7 +2307,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 batch_in.tokens[0].seq_id == 0 && batch_in.tokens[1].seq_id == 0 &&
                 batch_in.tokens[0].pos[0] == f_pos0 && batch_in.tokens[1].pos[0] == f_pos0 + 1 &&
                 batch_in.tokens[0].id == f_id_last && batch_in.tokens[1].id == f_draft;
-            if (same && llama_get_bridge_tokens(ctx_tgt, f_tok, 2) == 2) {
+            const int64_t t_tok0 = COMMON_UNLIKELY(spec_timing()) ? ggml_time_us() : 0;
+            const bool got_tok = same && llama_get_bridge_tokens(ctx_tgt, f_tok, 2) == 2;
+            if (COMMON_UNLIKELY(spec_timing())) {
+                t_f_tok_us += ggml_time_us() - t_tok0;
+            }
+            if (got_tok) {
                 f_have       = true;
                 skip_catchup = true;
             } else {
@@ -2399,7 +2419,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dev_rows) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
+                const int64_t t_rows0 = COMMON_UNLIKELY(spec_timing()) ? ggml_time_us() : 0;
                 llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
+                if (COMMON_UNLIKELY(spec_timing())) {
+                    t_f_rows_us += ggml_time_us() - t_rows0;
+                }
                 continue;
             }
 
@@ -2461,10 +2485,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
-        const int64_t t_d0 = ggml_time_us();
+        const int64_t t_d0 = COMMON_UNLIKELY(spec_timing()) ? ggml_time_us() : 0;
         draft_impl(dparams);
-        t_f_draft_us += ggml_time_us() - t_d0;
-        n_f_draft++;
+        if (COMMON_UNLIKELY(spec_timing())) {
+            t_f_draft_us += ggml_time_us() - t_d0;
+            n_f_draft++;
+        }
     }
 
     void draft_impl(common_speculative_draft_params_vec & dparams) {

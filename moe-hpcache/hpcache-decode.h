@@ -1,12 +1,19 @@
 #pragma once
 
+// branch hint for cold paths (diagnostics, logging, the event log)
+#if defined(__GNUC__) || defined(__clang__)
+#define HPCACHE_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define HPCACHE_UNLIKELY(x) (x)
+#endif
+
 #include "hpcache-cpu.h"
 #include "hpcache-arena.h"
 #include "hpcache-cuda.h"
 #ifdef HPCACHE_EVENT_LOG
 #include "hpcache-metrics.h"
 // a host thread logs into its own ring; without HPCACHE_EVENT_LOG the call is not compiled
-#define HPCACHE_LOG(ring, ...) do { if ((ring) != nullptr) { hpcache_metrics::host_log(*(ring), __VA_ARGS__); } } while (0)
+#define HPCACHE_LOG(ring, ...) do { if (HPCACHE_UNLIKELY((ring) != nullptr)) { hpcache_metrics::host_log(*(ring), __VA_ARGS__); } } while (0)
 #else
 #define HPCACHE_LOG(...) do { } while (0)
 #endif
