@@ -127,7 +127,8 @@ struct hpcache_decoder::layer {
     hpcache_vmm           vmm[3];        // pool_vmm: the ranges of gate, up and down
     bool                  vmm_on  = false;
     bool                  vmm_off = false;
-    int                   aslot[hpcache_admit_max] = { -1, -1 };   // stage_admit: unmapped slots that the stage kernels write their first experts into
+    static_assert(hpcache_admit_max == 8, "aslot initializer");
+    int                   aslot[hpcache_admit_max] = { -1, -1, -1, -1, -1, -1, -1, -1 };   // stage_admit: unmapped slots that the stage kernels write their first experts into
     std::vector<uint8_t>  hot;           // stage_hot: misses whose score beats the weakest resident expert (table entry hpcache_slot_hot)
     bool is_aslot(int s) const {
         for (int j = 0; j < hpcache_admit_max; ++j) {
@@ -226,6 +227,88 @@ hpcache_decoder::hpcache_decoder(const llama_moe_host * host, int n_threads, con
     if (opts.arena) {
         init_arena();
     }
+    if (opts.ple_ram) {
+        init_ple();
+    }
+}
+
+static const char * const k_ple_name = "per_layer_token_embd.weight";
+
+// The per-layer embedding table, read once from the GGUF into a region of our own. The model keeps it in its
+// mapping and reads the rows of each token from disk on demand; attach_ple points the tensor at this copy.
+void hpcache_decoder::init_ple() {
+    const char * model = host != nullptr && host->get_param != nullptr ? host->get_param(host->ctx, "model") : nullptr;
+    if (model == nullptr) {
+        return;
+    }
+    auto a = std::make_unique<hpcache_arena>();
+    std::string error;
+    const bool ok = a->open(model, SIZE_MAX, 0, {}, [this](const std::string & m) { log(GGML_LOG_LEVEL_INFO, m); }, error,
+            [](const std::string & name) { return name == k_ple_name ? 0 : -1; }, "per-layer embedding");
+    if (!ok) {
+        log(GGML_LOG_LEVEL_INFO, "ple_ram: " + error + ", the table stays in the model mapping");
+        return;
+    }
+    ple_arena = std::move(a);
+}
+
+// the model tensor named name among the sources of root, nullptr when the graph does not reach it
+static ggml_tensor * find_source(ggml_tensor * root, const char * name) {
+    std::vector<ggml_tensor *> stack = { root };
+    std::set<const ggml_tensor *> seen;
+    while (!stack.empty()) {
+        ggml_tensor * t = stack.back();
+        stack.pop_back();
+        if (t == nullptr || !seen.insert(t).second) {
+            continue;
+        }
+        if (strcmp(t->name, name) == 0) {
+            return t;
+        }
+        for (ggml_tensor * s : t->src) {
+            stack.push_back(s);
+        }
+        stack.push_back(t->view_src);
+    }
+    return nullptr;
+}
+
+// Point the model's per-layer embedding tensor at the locked copy, once, after the bytes are compared at three places.
+// The host has no tensor lookup, so the tensor is found among the sources of a layer input (from layer 1 on, the
+// inputs depend on the per-layer embedding of the earlier layers).
+void hpcache_decoder::attach_ple(ggml_tensor * root) {
+    if (ple_attached || !ple_arena) {
+        return;
+    }
+    ggml_tensor * t = find_source(root, k_ple_name);
+    if (t == nullptr || t->data == nullptr) {
+        return;   // not reached from this layer, or the model is not loaded yet: a later layer build tries again
+    }
+    ple_attached = true;
+    if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+        log(GGML_LOG_LEVEL_WARN, std::string("ple_ram: ") + k_ple_name + " is not in a host buffer, the locked copy is not used");
+        ple_arena.reset();
+        return;
+    }
+    uint8_t * p = ple_arena->find(t->name, ggml_nbytes(t));
+    if (p == nullptr) {
+        log(GGML_LOG_LEVEL_WARN, std::string("ple_ram: ") + k_ple_name + " has a different size in the model, the locked copy is not used");
+        ple_arena.reset();
+        return;
+    }
+    const size_t n = ggml_nbytes(t);
+    const size_t len = std::min<size_t>(4096, n);
+    const size_t at[3] = { 0, (n / 2) / 64 * 64, n - len };
+    for (size_t o : at) {
+        if (memcmp((const uint8_t *) t->data + o, p + o, len) != 0) {
+            log(GGML_LOG_LEVEL_ERROR, std::string("ple_ram: ") + k_ple_name + " differs from the model mapping at offset " +
+                    std::to_string(o) + ", the locked copy is not used");
+            ple_arena.reset();
+            return;
+        }
+    }
+    t->data = p;
+    log(GGML_LOG_LEVEL_INFO, std::string("ple_ram: ") + k_ple_name + " (" + std::to_string(n >> 20) + " MiB) now reads from the copy in RAM");
 }
 
 // A CUDA device with its own memory. Under WSL the backend reports the card as an integrated GPU (type IGPU), with the
@@ -447,6 +530,12 @@ hpcache_decoder::~hpcache_decoder() {
         snprintf(buf, sizeof(buf), "swap kernel: %lld experts copied by %lld kernels, %lld by the copier (not page-locked)",
                 (long long) n_swap_kernel, (long long) n_swap_launches, (long long) n_swap_copier);
         log(GGML_LOG_LEVEL_INFO, buf);
+        snprintf(buf, sizeof(buf),
+                "swap kernel: the next round waited %.1f us on average (max %lld us, %.2f ms total), "
+                "found the kernel still running %lld of %lld times",
+                swk_waits > 0 ? double(swk_wait_us_sum) / swk_waits : 0.0, (long long) swk_wait_us_max,
+                swk_wait_us_sum / 1000.0, (long long) swk_blocked, (long long) swk_waits);
+        log(GGML_LOG_LEVEL_INFO, buf);
     }
     if (adm_host != nullptr) {
         char buf[200];
@@ -586,6 +675,7 @@ hpcache_decoder::~hpcache_decoder() {
     hpcache_cuda_tables_free(tables);
     hpcache_cuda_mapped_free(adm_host);
     adm_host = adm_dev = nullptr;
+    adm_slot_dev = nullptr;   // not freed, like d_stage_table and gtab_dev (hpcache_cuda_upload has no free)
     hpcache_doorbell_free(db);
     hpcache_cuda_keepalive_stop(gpu2_keepalive);
     if (gpu2_stage_buf != nullptr) {
@@ -1071,7 +1161,8 @@ void hpcache_decoder::alloc_pool(layer & l, int il) {
     l.spare = n_seed < n_slots ? n_slots - 1 : -1;
     // stage_admit: the slots after the seeded ones stay unmapped for the stage kernels (the layer keeps at least one mapped slot)
     l.hot.assign(l.n_expert, 0);
-    if (opts.stage_admit && l.pcie && il >= 0 && il < adm_layers) {
+    // fetch_admit reserves no slot: the stage kernels write over the coldest residents (arm_admit lists them)
+    if (opts.stage_admit && !opts.fetch_admit && l.pcie && il >= 0 && il < adm_layers) {
         const int na = std::max(1, std::min(opts.admit_slots, hpcache_admit_max));
         for (int j = 0; j < na && n_seed >= 2; ++j) {
             --n_seed;
@@ -1091,8 +1182,8 @@ void hpcache_decoder::alloc_pool(layer & l, int il) {
     }
     hpcache_cuda_copy_wait();
     stage_table(l);
-    flush_tables();
     arm_admit(l);
+    flush_tables();
 }
 
 // Free memory of the pool device as total minus used, read from NVML. cudaMemGetInfo reports 0 once the share the OS
@@ -1546,11 +1637,11 @@ void hpcache_decoder::grow_pool() {
         n_grown += n_extra;
         ++n_layers_grown;
     }
-    flush_tables();
     // the admit slots of the grown layers are in new buffers: what the last step staged into them is gone
     for (auto & entry : added) {
         arm_admit(*entry.first);
     }
+    flush_tables();
     pool_used += added_bytes;
     pool_slots += n_grown;
     pool_rank_limit = std::min<int64_t>(rank, (int64_t) profile.size());
@@ -1588,6 +1679,13 @@ void hpcache_decoder::flush_tables() {
         hpcache_cuda_tables_upload(tables, tables_dirty_upto);
         tables_dirty_upto = 0;
     }
+    if (adm_dirty && adm_slot_dev != nullptr) {
+        hpcache_cuda_upload_to(adm_slot_dev, adm_up.data(), adm_up.size() * sizeof(int32_t));
+        if (adm_beat_dev != nullptr && adm_beat_upto > 0) {
+            hpcache_cuda_upload_to(adm_beat_dev, adm_beat.data(), size_t(adm_beat_upto) * adm_beat_stride);
+        }
+    }
+    adm_dirty = false;
 }
 
 // copy expert e of the CPU tensors into a slot of the pool
@@ -1710,6 +1808,26 @@ void hpcache_decoder::submit_swaps(const std::vector<pending_swap> & jobs) {
         copier_submit(jobs);
         return;
     }
+    if (!swap_reserved) {
+        // one chunk list for the largest round: the most experts admit() queues (fills + swaps), each at the largest
+        // per-expert tensor sizes of any layer
+        swap_reserved = true;
+        size_t bytes[4] = {};
+        for (const auto & entry : layers) {
+            const layer & l = *entry.second;
+            const ggml_tensor * dst[4] = { l.p_gate, l.p_up, l.p_down, l.p_gate_up };
+            for (int t = 0; t < 4; ++t) {
+                if (dst[t] != nullptr) {
+                    bytes[t] = std::max(bytes[t], size_t(dst[t]->nb[2]));
+                }
+            }
+        }
+        const int swap_cap = (opts.fetch_admit && !opts.fetch_score) ? std::max(0, opts.fetch_swaps) : opts.max_swaps;
+        const int max_jobs = std::max(0, opts.fill_swaps) + std::max(0, swap_cap);
+        if (!hpcache_cuda_swap_reserve(pool_device_index, bytes, 4, std::max(max_jobs, (int) jobs.size()))) {
+            log(GGML_LOG_LEVEL_WARN, "swap kernel: could not reserve the chunk list, it is allocated per launch instead");
+        }
+    }
     std::vector<pending_swap> rest;
     std::vector<hpcache_swap_copy> copies;
     for (const pending_swap & j : jobs) {
@@ -1754,8 +1872,16 @@ void hpcache_decoder::publish_pending() {
         const bool blocked = copier_busy.load() || (swap_kernel_busy && !hpcache_cuda_swap_done());
         copier_wait();
         if (swap_kernel_busy) {
+            // the swap kernel's own share: was it still running, and how long the round waited for it
+            const bool running = !hpcache_cuda_swap_done();
+            const int64_t k0 = adm_now();
             hpcache_cuda_swap_wait();
+            const int64_t k_us = adm_now() - k0;
             swap_kernel_busy = false;
+            ++swk_waits;
+            swk_blocked += running ? 1 : 0;
+            swk_wait_us_sum += k_us;
+            swk_wait_us_max = std::max(swk_wait_us_max, k_us);
         }
         const int64_t w_us = adm_now() - w0;
         ++pub_waits;
@@ -1788,15 +1914,20 @@ void hpcache_decoder::publish_pending() {
 
 // stage_admit: point the stage kernels of layer l at its admit slot (-1 when it has none). Only between steps: the kernels of a
 // running graph read the value.
+// fetch_admit: instead of the admit slots, the candidate victims of layer l, the coldest slots first (empty ones before any resident),
+// without the spare and without the slots a pending swap writes or unmaps. The stage kernels skip a candidate whose expert the step
+// routes. Called at the end of every admission round, so the list follows the scores and the swaps.
 void hpcache_decoder::arm_admit(layer & l) {
     constexpr int A = hpcache_admit_max;
-    if (l.aslot[0] < 0 || l.table_index < 0 || l.table_index >= adm_layers) {
+    const int LA = adm_layers * A;
+    if (l.table_index < 0 || l.table_index >= adm_layers || (!opts.fetch_admit && l.aslot[0] < 0) ||
+            (opts.fetch_admit && (!opts.stage_admit || !l.pcie || l.n_slots == 0))) {
         return;
     }
     if (adm_host == nullptr) {
         void * h = nullptr;
         void * d = nullptr;
-        if (!hpcache_cuda_mapped_alloc(pool_device_index, size_t(2 * adm_layers * A) * sizeof(int32_t), &h, &d)) {
+        if (!hpcache_cuda_mapped_alloc(pool_device_index, size_t(3 * LA) * sizeof(int32_t), &h, &d)) {
             log(GGML_LOG_LEVEL_WARN, "stage admit: no mapped memory, off");
             opts.stage_admit = false;
             for (int & s : l.aslot) {
@@ -1806,14 +1937,76 @@ void hpcache_decoder::arm_admit(layer & l) {
         }
         adm_host = static_cast<int32_t *>(h);
         adm_dev  = static_cast<int32_t *>(d);
-        for (int i = 0; i < 2 * adm_layers * A; ++i) {
+        for (int i = 0; i < 3 * LA; ++i) {
             adm_host[i] = -1;
         }
+        adm_up.assign(size_t(2 * LA), -1);
+        adm_slot_dev = (int32_t *) hpcache_cuda_upload(pool_device_index >= 0 ? pool_device_index : hpcache_cuda_get_device(), adm_up.data(),
+                adm_up.size() * sizeof(int32_t));
+        if (opts.fetch_admit && adm_slot_dev == nullptr) {
+            log(GGML_LOG_LEVEL_WARN, "fetch admit: no device memory for the candidates, off (and no admit slots: no admission)");
+            opts.fetch_admit = false;
+            return;
+        }
+        if (opts.fetch_admit && opts.fetch_score) {
+            adm_beat.assign(size_t(adm_layers) * adm_beat_stride, 0);
+            adm_beat_dev = (uint8_t *) hpcache_cuda_upload(pool_device_index >= 0 ? pool_device_index : hpcache_cuda_get_device(),
+                    adm_beat.data(), adm_beat.size());
+            if (adm_beat_dev == nullptr) {
+                log(GGML_LOG_LEVEL_WARN, "fetch score: no device memory, every staged expert is kept");
+                opts.fetch_score = false;
+            }
+        }
     }
-    for (int j = 0; j < A; ++j) {
-        adm_host[l.table_index * A + j] = l.aslot[j];
-        adm_host[adm_layers * A + l.table_index * A + j] = -1;
+    const int base = l.table_index * A;
+    if (!opts.fetch_admit) {
+        for (int j = 0; j < A; ++j) {
+            adm_host[base + j] = l.aslot[j];
+            adm_up[base + j]   = l.aslot[j];
+            adm_host[LA + base + j] = -1;
+        }
+        adm_dirty = true;
+        return;
     }
+    std::vector<int> cand;
+    cand.reserve(l.n_slots);
+    for (int s = 0; s < l.n_slots; ++s) {
+        if (s == l.spare) {
+            continue;
+        }
+        bool busy = false;
+        for (const pending_swap & p : pending) {
+            if (p.l == &l && (p.slot == s || p.victim == s)) {
+                busy = true;
+                break;
+            }
+        }
+        if (!busy) {
+            cand.push_back(s);
+        }
+    }
+    auto key = [&](int s) { return l.slot_expert[s] < 0 ? -1e30f : l.score[l.slot_expert[s]]; };
+    const int nc = std::min<int>(A, (int) cand.size());
+    std::partial_sort(cand.begin(), cand.begin() + nc, cand.end(), [&](int x, int y) { return key(x) < key(y); });
+    for (int c = 0; c < A; ++c) {
+        adm_up[base + c]      = c < nc ? cand[c] : -1;
+        adm_up[LA + base + c] = c < nc ? l.slot_expert[cand[c]] : -1;
+    }
+    if (opts.fetch_score && adm_beat_dev != nullptr && l.n_expert <= adm_beat_stride) {
+        // the candidates are coldest first, so expert e beats a prefix of them. The old admit test, score > victim + 1, runs after
+        // the step, when routing has added at least 1 to a staged expert's score (the follower adds 1 per token); before it that is
+        // score > victim
+        uint8_t * beat = adm_beat.data() + size_t(l.table_index) * adm_beat_stride;
+        for (int e = 0; e < l.n_expert; ++e) {
+            int b = 0;
+            while (b < nc && key(cand[b]) < l.score[e]) {
+                ++b;
+            }
+            beat[e] = (uint8_t) b;
+        }
+        adm_beat_upto = std::max(adm_beat_upto, l.table_index + 1);
+    }
+    adm_dirty = true;
 }
 
 hpcache_stage_args hpcache_decoder::stage_args(int il, const hpcache_stage_args & base) {
@@ -1829,7 +2022,8 @@ hpcache_stage_args hpcache_decoder::stage_args(int il, const hpcache_stage_args 
             l = it->second.get();
         }
     }
-    if (l == nullptr || l->aslot[0] < 0 || l->table_index < 0) {
+    if (l == nullptr || l->table_index < 0 || l->table_index >= adm_layers || (!opts.fetch_admit && l->aslot[0] < 0) ||
+            (opts.fetch_admit && adm_slot_dev == nullptr)) {
         return a;
     }
     // the pool tensors in the order of the staged ones (init_pcie: gate, up, down, gate_up, skipping the missing), same expert size
@@ -1846,8 +2040,17 @@ hpcache_stage_args hpcache_decoder::stage_args(int il, const hpcache_stage_args 
         }
         a.pool[n++] = pool[i]->data;
     }
-    a.admit_slot = adm_dev + l->table_index * hpcache_admit_max;
-    a.admitted   = adm_dev + adm_layers * hpcache_admit_max + l->table_index * hpcache_admit_max;
+    const int LA  = adm_layers * hpcache_admit_max;
+    const int off = l->table_index * hpcache_admit_max;
+    a.admit_slot = (adm_slot_dev != nullptr ? adm_slot_dev : adm_dev) + off;
+    a.admitted   = adm_dev + LA + off;
+    if (opts.fetch_admit) {
+        a.cand_expert   = adm_slot_dev + LA + off;
+        a.admitted_slot = adm_dev + 2 * LA + off;
+        if (opts.fetch_score && adm_beat_dev != nullptr && l->n_expert <= adm_beat_stride) {
+            a.beat = adm_beat_dev + size_t(l->table_index) * adm_beat_stride;
+        }
+    }
     return a;
 }
 
@@ -1859,6 +2062,48 @@ void hpcache_decoder::admit_staged(std::vector<layer *> & touched) {
         return;
     }
     constexpr int A = hpcache_admit_max;
+    if (opts.fetch_admit) {
+        // the stage kernels wrote staged expert e over the victim slot s: the victim is gone whatever happens next, and e is
+        // mapped there unless it became resident elsewhere meanwhile (then the slot stays empty)
+        const int LA = adm_layers * A;
+        for (auto & entry : layers) {
+            layer & l = *entry.second;
+            if (l.table_index < 0 || l.table_index >= adm_layers) {
+                continue;
+            }
+            bool changed = false;
+            for (int j = 0; j < A; ++j) {
+                int32_t & re = adm_host[LA + l.table_index * A + j];
+                int32_t & rs = adm_host[2 * LA + l.table_index * A + j];
+                const int e = re;
+                const int s = rs;
+                re = -1;
+                rs = -1;
+                if (e < 0 || e >= l.n_expert || s < 0 || s >= l.n_slots) {
+                    continue;
+                }
+                ++n_stage_seen;
+                const int old = l.slot_expert[s];
+                if (old >= 0) {
+                    l.slot_of[old] = -1;
+                }
+                l.slot_expert[s] = -1;
+                changed = true;
+                if (l.slot_of[e] >= 0 || (!l.slot2_of.empty() && l.slot2_of[e] >= 0)) {
+                    ++n_stage_refused;
+                    continue;
+                }
+                l.slot_expert[s] = e;
+                l.slot_of[e] = s;
+                l.score[e] = std::max(l.score[e], 3.0f);
+                ++n_stage_admitted;
+            }
+            if (changed) {
+                touched.push_back(&l);
+            }
+        }
+        return;
+    }
     for (auto & entry : layers) {
         layer & l = *entry.second;
         if (l.aslot[0] < 0 || l.table_index < 0 || l.table_index >= adm_layers) {
@@ -2193,6 +2438,9 @@ static void stamp_cb(ggml_tensor * dst, int, int, void * userdata);
 #endif
 
 ggml_tensor * hpcache_decoder::build_layer(const llama_moe_layer_request & req) {
+    if (HPCACHE_UNLIKELY(!ple_attached && ple_arena)) {
+        attach_ple(req.cur);
+    }
     if (!ok() || !cuda_stream_api() || req.ffn_op != LLAMA_MOE_FFN_SILU || req.n_tokens < 1 || req.n_tokens > opts.max_tokens ||
             (req.n_tokens > 1 && opts.gpu2) || req.down_exps == nullptr ||
             (req.gate_exps == nullptr && req.gate_up_exps == nullptr) ||
@@ -2245,7 +2493,7 @@ ggml_tensor * hpcache_decoder::build_layer(const llama_moe_layer_request & req) 
     static const bool pcie_multi_env = [] { const char * e = getenv("HPCACHE_PCIE_MULTI"); return e == nullptr || atoi(e) != 0; }();
     bool use_win_pcie = l->pcie && multi && opts.pcie_multi && pcie_multi_env && l->n_slots > 0 && req.n_expert <= 1024;
     if (use_win_pcie && d_stage_table == nullptr) {
-        std::vector<int32_t> neg(1024, -1);
+        std::vector<int32_t> neg(1024 + hpcache_stage_sel_n, -1);   // the table, then the selection
         d_stage_table = (int32_t *) hpcache_cuda_upload(pool_device_index >= 0 ? pool_device_index : hpcache_cuda_get_device(),
                 neg.data(), neg.size() * sizeof(int32_t));
         stage_table_n = d_stage_table != nullptr ? 1024 : 0;
@@ -2400,6 +2648,7 @@ ggml_tensor * hpcache_decoder::build_layer(const llama_moe_layer_request & req) 
             op_ctx sc = octx;
             sc.stage = &l->stage;
             sc.stage_table = d_stage_table;
+            sc.stage_sel = d_stage_table + 1024;
             sc.win_cap = l->win_cap;
             op_ctxs.push_back(sc);
             ud_win = &op_ctxs.back();
@@ -2608,7 +2857,7 @@ static void pcie_stage_win_cb(ggml_tensor * dst, int, int, void * userdata) {
     // the window's remap ops map an unstaged expert to miss_id, so with -1 no op reads the unused slots
     hpcache_cuda_pcie_stage_window(custom_get_stream(dst), (const int32_t *) ids->data, (int) (ids->nb[1] / sizeof(int32_t)),
             (int) ids->ne[1], c->table, (int) ids->ne[0], c->n_expert, c->win_cap, win_model(), c->stage_table,
-            c->decoder->stage_args(c->il, *c->stage), side, !stage_skip_unused(c));
+            c->stage_sel, c->decoder->stage_args(c->il, *c->stage), side, !stage_skip_unused(c));
 }
 
 static void pcie_join_cb(ggml_tensor * dst, int, int, void *) {
@@ -2762,7 +3011,9 @@ void hpcache_decoder::serve(uint32_t seq) {
         }
     }
 
-    if (const char * path = getenv("HPCACHE_ROUTING_TRACE")) {
+    // read once: serve() runs once per layer on the critical path
+    static const char * routing_trace_path = getenv("HPCACHE_ROUTING_TRACE");
+    if (const char * path = routing_trace_path; HPCACHE_UNLIKELY(path != nullptr)) {
         static FILE * trace = fopen(path, "wb");
         if (trace != nullptr) {
             int32_t rec[33];
@@ -3405,8 +3656,10 @@ void hpcache_decoder::admit() {
     if ((int) fills.size() > opts.fill_swaps) {
         fills.resize(opts.fill_swaps);
     }
-    if ((int) swaps.size() > opts.max_swaps) {
-        swaps.resize(opts.max_swaps);
+    // fetch_admit: the staged experts fill the pool, the swap kernel only tops it up (Strata's adaptive tier, ~1.4 a round)
+    const int swap_cap = (opts.fetch_admit && !opts.fetch_score) ? std::max(0, opts.fetch_swaps) : opts.max_swaps;
+    if ((int) swaps.size() > swap_cap) {
+        swaps.resize(swap_cap);
     }
 
     // queue every copy. A replaced expert is unmapped now, so no step reads a slot that is being written;
@@ -3463,7 +3716,63 @@ void hpcache_decoder::admit() {
         }
     }
     mark_hot();
+    if (opts.fetch_admit) {
+        // the next step's victims, after this round's swaps and decay
+        for (auto & entry : layers) {
+            arm_admit(*entry.second);
+        }
+        flush_tables();
+    }
     g_adm_decay += adm_now() - a4;
+    check_slots();
+}
+
+// HPCACHE_FETCH_CHECK=1 (diagnostic): every 8 admission rounds, the first 256 bytes of each tensor of every mapped pool slot against
+// the arena bytes of the expert the host maps there, so a slot that holds another expert than its table says shows up
+void hpcache_decoder::check_slots() {
+    static const bool on = getenv("HPCACHE_FETCH_CHECK") != nullptr && atoi(getenv("HPCACHE_FETCH_CHECK")) != 0;
+    static int64_t rounds = 0;
+    if (HPCACHE_UNLIKELY(on) && ++rounds % 8 == 0) {
+        if (swap_kernel_busy) {
+            hpcache_cuda_swap_wait();   // a pending copy lands only in an unmapped slot, but keep the device quiet
+        }
+        constexpr size_t n = 256;
+        std::vector<uint8_t> dev(n);
+        int64_t checked = 0, bad = 0;
+        for (auto & entry : layers) {
+            layer & l = *entry.second;
+            const ggml_tensor * src[4] = { l.t_gate, l.t_up, l.t_down, l.t_gate_up };
+            const ggml_tensor * dst[4] = { l.p_gate, l.p_up, l.p_down, l.p_gate_up };
+            for (int s = 0; s < l.n_slots; ++s) {
+                const int e = l.slot_expert[s];
+                if (e < 0 || l.slot_of[e] != s) {
+                    continue;
+                }
+                for (int t = 0; t < 4; ++t) {
+                    if (src[t] == nullptr || dst[t] == nullptr || src[t]->data == nullptr || dst[t]->data == nullptr) {
+                        continue;
+                    }
+                    const size_t nb = std::min(n, size_t(src[t]->nb[2]));
+                    if (!hpcache_cuda_download(dev.data(), (const char *) dst[t]->data + size_t(s) * dst[t]->nb[2], nb)) {
+                        continue;
+                    }
+                    ++checked;
+                    if (memcmp(dev.data(), (const char *) src[t]->data + size_t(e) * src[t]->nb[2], nb) != 0) {
+                        if (bad < 8) {
+                            char buf[160];
+                            snprintf(buf, sizeof(buf), "fetch check: layer %d slot %d tensor %d does not hold expert %d", entry.first, s, t, e);
+                            log(GGML_LOG_LEVEL_WARN, buf);
+                        }
+                        ++bad;
+                    }
+                }
+            }
+        }
+        char buf[160];
+        snprintf(buf, sizeof(buf), "fetch check (round %lld): %lld slot tensors checked, %lld wrong", (long long) rounds, (long long) checked,
+                (long long) bad);
+        log(bad > 0 ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO, buf);
+    }
 }
 
 // Every 16 steps: how long did the GPU wait for the CPU, per layer? A long wait means the CPU is the slower path and
@@ -3603,7 +3912,9 @@ void hpcache_decoder::end() {
         last_rt = n_routed.load(); last_hit = n_hit.load(); last_sw = n_swapped; last_swus = swap_us;
     }
 
-    if (pool_used > 0 && opts.swap_every > 0 && ++steps % opts.swap_every == 0) {
+    // fetch_admit: every step, the stage kernels overwrote victims that the host must unmap before the next step
+    const int every = opts.fetch_admit ? 1 : opts.swap_every;
+    if (pool_used > 0 && every > 0 && ++steps % every == 0) {
         HPCACHE_LOG(ring_main, HPE_END_ADMIT_START, (uint32_t) n_decode.load(), -2);
         const auto t0 = std::chrono::steady_clock::now();
         admit();

@@ -200,6 +200,48 @@ static __global__ void wait_merge_kernel(const volatile uint32_t * flag, const v
         }
     }
     __syncthreads();
+    // y (and y2) are in mapped host memory. A volatile 4-byte load per element is one PCIe round trip that the store after it
+    // waits out before the next load issues: 10 round trips per token on the critical path. Here every load of a pass is issued
+    // before its first store, 16 bytes each, as Strata's copy_rows_from_mapped does: one round trip for up to 4 tokens.
+    // __ldcv fetches again (not from cache) without the ordering of volatile, so the loads overlap.
+    const bool vec = (n & 3) == 0 && (reinterpret_cast<uintptr_t>(dst) & 15) == 0 && (reinterpret_cast<uintptr_t>(y) & 15) == 0 &&
+            (y2 == nullptr || (reinterpret_cast<uintptr_t>(y2) & 15) == 0);
+    if (vec) {
+        constexpr int R = 10;   // 256 threads x 10 float4 = 4 tokens of 2560 in one pass
+        const int n4 = n >> 2;
+        const float4 * a4 = reinterpret_cast<const float4 *>(const_cast<const float *>(y));
+        const float4 * b4 = reinterpret_cast<const float4 *>(const_cast<const float *>(y2));
+        float4 * d4 = reinterpret_cast<float4 *>(dst);
+        for (int base = 0; base < n4; base += R * (int) blockDim.x) {
+            float4 a[R];
+            float4 b[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int i = base + r * (int) blockDim.x + (int) threadIdx.x;
+                if (i < n4) {
+                    a[r] = __ldcv(a4 + i);
+                    if (b4 != nullptr) {
+                        b[r] = __ldcv(b4 + i);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int i = base + r * (int) blockDim.x + (int) threadIdx.x;
+                if (i < n4) {
+                    float4 v = a[r];
+                    if (b4 != nullptr) {
+                        v.x += b[r].x;
+                        v.y += b[r].y;
+                        v.z += b[r].z;
+                        v.w += b[r].w;
+                    }
+                    d4[i] = v;
+                }
+            }
+        }
+        return;
+    }
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         dst[i] = y2 != nullptr ? y[i] + y2[i] : y[i];
     }
@@ -519,6 +561,14 @@ bool hpcache_cuda_tables_upload(const hpcache_table_block & b, int n_tables) {
     return cudaMemcpy(b.d, b.h, size_t(n_tables) * size_t(b.n_expert) * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+bool hpcache_cuda_upload_to(void * dst, const void * src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+bool hpcache_cuda_download(void * dst, const void * src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
 static cudaStream_t copy_stream() {
     static cudaStream_t s = nullptr;
     if (s == nullptr && cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
@@ -617,6 +667,76 @@ static struct {
     bool                 launched = false;
 } swap_state;
 
+static int swap_chunks_of(size_t bytes) {
+    return int((bytes / 16 + swap_chunk_n16 - 1) / swap_chunk_n16);
+}
+
+// the swap stream and event, created on first use; call with the swap device current
+static bool swap_stream_init(int device) {
+    if (swap_state.stream != nullptr) {
+        return true;
+    }
+    int least = 0, greatest = 0;
+    cudaDeviceGetStreamPriorityRange(&least, &greatest);   // the least urgent one: every other kernel goes first
+    if (cudaStreamCreateWithPriority(&swap_state.stream, cudaStreamNonBlocking, least) != cudaSuccess ||
+        cudaEventCreateWithFlags(&swap_state.done, cudaEventDisableTiming) != cudaSuccess) {
+        return false;
+    }
+    swap_state.device = device;
+    return true;
+}
+
+// the chunk list for n_chunks entries; no kernel may be reading the old list
+static bool swap_chunks_alloc(int n_chunks) {
+    if (n_chunks <= swap_state.cap) {
+        return true;
+    }
+    if (swap_state.h_chunks != nullptr) {
+        cudaFreeHost(swap_state.h_chunks);
+        swap_state.h_chunks = nullptr;
+        swap_state.d_chunks = nullptr;
+        swap_state.cap = 0;
+    }
+    void * h = nullptr;
+    void * d = nullptr;
+    if (cudaHostAlloc(&h, size_t(n_chunks) * sizeof(hpcache_swap_chunk), cudaHostAllocMapped) != cudaSuccess) {
+        return false;
+    }
+    if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+        cudaFreeHost(h);
+        return false;
+    }
+    swap_state.h_chunks = static_cast<hpcache_swap_chunk *>(h);
+    swap_state.d_chunks = static_cast<hpcache_swap_chunk *>(d);
+    swap_state.cap = n_chunks;
+    return true;
+}
+
+bool hpcache_cuda_swap_reserve(int device, const size_t * tensor_bytes, int n_tensors, int max_experts) {
+    int per_expert = 0;
+    for (int t = 0; t < n_tensors; ++t) {
+        per_expert += swap_chunks_of(tensor_bytes[t]);
+    }
+    const int n_chunks = std::max(per_expert * std::max(max_experts, 1), 1024);
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (device >= 0) {
+        cudaSetDevice(device);
+    }
+    bool ok = swap_stream_init(device);
+    // a reserve after a launch: the kernel must be done with the old list before it is freed
+    if (ok && swap_state.launched && n_chunks > swap_state.cap) {
+        ok = cudaEventSynchronize(swap_state.done) == cudaSuccess;
+        swap_state.launched = !ok;
+    }
+    ok = ok && swap_chunks_alloc(n_chunks);
+    if (!ok) {
+        cudaGetLastError();
+    }
+    cudaSetDevice(prev);
+    return ok;
+}
+
 bool hpcache_cuda_swap_copy(int device, const hpcache_swap_copy * copies, int n) {
     if (n <= 0) {
         return true;
@@ -631,14 +751,8 @@ bool hpcache_cuda_swap_copy(int device, const hpcache_swap_copy * copies, int n)
         cudaSetDevice(prev);
         return false;
     };
-    if (swap_state.stream == nullptr) {
-        int least = 0, greatest = 0;
-        cudaDeviceGetStreamPriorityRange(&least, &greatest);   // the least urgent one: every other kernel goes first
-        if (cudaStreamCreateWithPriority(&swap_state.stream, cudaStreamNonBlocking, least) != cudaSuccess ||
-            cudaEventCreateWithFlags(&swap_state.done, cudaEventDisableTiming) != cudaSuccess) {
-            return fail();
-        }
-        swap_state.device = device;
+    if (!swap_stream_init(device)) {
+        return fail();
     }
     // the chunk list is rewritten below, so the previous kernel must be done with it
     if (swap_state.launched && cudaEventSynchronize(swap_state.done) != cudaSuccess) {
@@ -648,28 +762,11 @@ bool hpcache_cuda_swap_copy(int device, const hpcache_swap_copy * copies, int n)
 
     int n_chunks = 0;
     for (int i = 0; i < n; ++i) {
-        n_chunks += int((copies[i].bytes / 16 + swap_chunk_n16 - 1) / swap_chunk_n16);
+        n_chunks += swap_chunks_of(copies[i].bytes);
     }
-    if (n_chunks > swap_state.cap) {
-        if (swap_state.h_chunks != nullptr) {
-            cudaFreeHost(swap_state.h_chunks);
-            swap_state.h_chunks = nullptr;
-            swap_state.d_chunks = nullptr;
-            swap_state.cap = 0;
-        }
-        const int cap = std::max(n_chunks, 1024);
-        void * h = nullptr;
-        void * d = nullptr;
-        if (cudaHostAlloc(&h, size_t(cap) * sizeof(hpcache_swap_chunk), cudaHostAllocMapped) != cudaSuccess) {
-            return fail();
-        }
-        if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
-            cudaFreeHost(h);
-            return fail();
-        }
-        swap_state.h_chunks = static_cast<hpcache_swap_chunk *>(h);
-        swap_state.d_chunks = static_cast<hpcache_swap_chunk *>(d);
-        swap_state.cap = cap;
+    // sized once by hpcache_cuda_swap_reserve; reallocated only if a round exceeds that bound
+    if (n_chunks > swap_state.cap && !swap_chunks_alloc(std::max(n_chunks, 1024))) {
+        return fail();
     }
     int c = 0;
     for (int i = 0; i < n; ++i) {
@@ -1057,17 +1154,28 @@ static unsigned stage_z() {
 
 // The copy of the stage kernels: block (j, t, z) copies its part of tensor t of selected expert j into staging slot j. With
 // admission on (a.pool, a.admit_slot[j] >= 0) the blocks of j < hpcache_admit_max also store into that pool slot, and block
-// (j, 0, 0) records which expert it wrote (-1 for none) in a.admitted[j]. Called by every thread of the block.
+// (j, 0, 0) records which expert it wrote (-1 for none) in a.admitted[j]. In victim mode (fetch_admit) vslot[j] is the pool slot
+// of staged expert j (from hpcache_pick_victims, -1 none) and block (j, 0, 0) also records it in a.admitted_slot[j]. Called by
+// every thread of the block.
 template <class Sel>
-static __device__ void stage_copy(const hpcache_stage_args & a, const Sel * sel, int g, bool zero_unused) {
+static __device__ void stage_copy(const hpcache_stage_args & a, const Sel * sel, int g, bool zero_unused,
+        const int32_t * vslot = nullptr) {
     const int j = blockIdx.x;
     const int t = blockIdx.y;
     __shared__ int adm_s;
     if (threadIdx.x == 0) {
-        // one read of the mapped slot per block, over PCIe
-        adm_s = (j < hpcache_admit_max && a.admit_slot != nullptr && a.pool[0] != nullptr) ? a.admit_slot[j] : -1;
+        const bool on = j < g && j < hpcache_admit_max && a.admit_slot != nullptr && a.pool[0] != nullptr;
+        if (a.cand_expert != nullptr) {
+            adm_s = (on && vslot != nullptr) ? vslot[j] : -1;
+        } else {
+            // one read of the admit slot per block, only when the block stages an expert
+            adm_s = on ? a.admit_slot[j] : -1;
+        }
         if (j < hpcache_admit_max && t == 0 && blockIdx.z == 0 && a.admitted != nullptr) {
             a.admitted[j] = (adm_s >= 0 && j < g) ? (int32_t) sel[j] : -1;
+            if (a.admitted_slot != nullptr) {
+                a.admitted_slot[j] = (adm_s >= 0 && j < g) ? adm_s : -1;
+            }
         }
     }
     __syncthreads();
@@ -1101,11 +1209,36 @@ static __device__ void stage_copy(const hpcache_stage_args & a, const Sel * sel,
     }
 }
 
+// Victim mode (fetch_admit): the pool slot of each of the g staged experts, the next candidate (coldest first) whose expert the
+// step does not route, so that no kernel of the step reads the slot it overwrites; -1 when the candidates run out. One thread.
+// With a.beat (fetch_score), staged expert j only takes a candidate c < beat[sel[j]], the coldest free one.
+template <class Sel, class Routed>
+static __device__ void hpcache_pick_victims(const hpcache_stage_args & a, int g, const Sel * sel, Routed routed, int32_t * out) {
+    bool used[hpcache_admit_max];
+    for (int c = 0; c < hpcache_admit_max; ++c) {
+        const int32_t s = a.admit_slot[c];
+        const int32_t e = a.cand_expert[c];
+        used[c] = s < 0 || (e >= 0 && routed(e));   // never usable this step
+    }
+    for (int j = 0; j < g && j < hpcache_admit_max; ++j) {
+        out[j] = -1;
+        const int lim = a.beat != nullptr ? (int) a.beat[sel[j]] : hpcache_admit_max;
+        for (int c = 0; c < lim && c < hpcache_admit_max; ++c) {
+            if (!used[c]) {
+                used[c] = true;
+                out[j] = a.admit_slot[c];
+                break;
+            }
+        }
+    }
+}
+
 // one block per (selected expert, tensor, 16 KiB chunk); every block repeats the selection, which is 32 loop steps
 static __global__ void pcie_stage_kernel(const int32_t * ids, const int32_t * table, int k, int n_expert, int m,
         const volatile int32_t * frac_ptr, const volatile int8_t * gtab, hpcache_stage_args a, bool zero_unused) {
     __shared__ int sel[32];
     __shared__ int g;
+    __shared__ int32_t vs[hpcache_admit_max];   // victim mode: the pool slot of each staged expert
     if (threadIdx.x == 0) {
         const int frac256 = gtab != nullptr ? 0 : *frac_ptr;
         int miss[32];
@@ -1141,9 +1274,20 @@ static __global__ void pcie_stage_kernel(const int32_t * ids, const int32_t * ta
         for (int j = 0; j < gg; ++j) {
             sel[j] = ids[pos[j]];
         }
+        if (a.cand_expert != nullptr && a.admit_slot != nullptr) {
+            // the token's routed experts: its k ids
+            hpcache_pick_victims(a, gg, sel, [&](int e) {
+                for (int i = 0; i < k && i < 32; ++i) {
+                    if (ids[i] == e) {
+                        return true;
+                    }
+                }
+                return false;
+            }, vs);
+        }
     }
     __syncthreads();
-    stage_copy(a, sel, g, zero_unused);
+    stage_copy(a, sel, g, zero_unused, a.cand_expert != nullptr ? vs : nullptr);
 }
 
 // the side stream of the fetch and its two events, made on the first call, which is before any graph is captured
@@ -1179,34 +1323,94 @@ struct hpcache_dev_hot {
     __device__ bool operator()(int e) const { return table != nullptr && table[e] == hpcache_slot_hot; }
 };
 
-// the stage kernel of a window: the selection is made by every block, block 0 also writes the table of the staged experts
-static __global__ void pcie_stage_window_kernel(const int32_t * ids, int stride, int n_tok, const int32_t * table, int k,
-        int n_expert, int cap, hpcache_win_model mdl, int32_t * stage_table, hpcache_stage_args a, bool zero_unused) {
-    __shared__ int32_t sel[32];
-    __shared__ int g;
-    if (threadIdx.x == 0) {
-        g = hpcache_window_select(ids, stride, n_tok, k, n_expert, hpcache_dev_hit{ table }, hpcache_dev_hot{ table }, cap < 32 ? cap : 32,
-                mdl, sel);
-    }
-    __syncthreads();
-    if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
+// the class of a slot-table entry, as the window selection asks for it: 0 a miss, 1 in the pool, 2 a hot miss
+struct hpcache_cls_hit {
+    const int8_t * cls;
+    __device__ bool operator()(int e) const { return cls[e] == 1; }
+};
+struct hpcache_cls_hot {
+    const int8_t * cls;
+    __device__ bool operator()(int e) const { return cls[e] == 2; }
+};
+
+static constexpr int win_sel_ids_max = 256;   // ids of a window kept in shared memory (32 tokens of k 8)
+
+// The selection of a window, one block. A single thread reading ids and table entries one after the other waits for each load,
+// so all threads first read the ids and the table classes they need into shared memory, then thread 0 selects from there. Writes
+// the selection to sel (the experts, then their count at [32]) for the copy kernel, and the table of the staged experts.
+static __global__ void pcie_window_select_kernel(const int32_t * ids, int stride, int n_tok, const int32_t * table, int k,
+        int n_expert, int cap, hpcache_win_model mdl, int32_t * stage_table, int32_t * sel, hpcache_stage_args a) {
+    __shared__ int8_t  cls[1024];      // only the entries of the window's ids are written, and only those are read
+    __shared__ uint8_t routed[1024];   // victim mode: 1 for every expert a token of the window routes
+    __shared__ int32_t s_ids[win_sel_ids_max];
+    __shared__ int32_t s_sel[32];
+    __shared__ int     g;
+    const bool victims = a.cand_expert != nullptr && a.admit_slot != nullptr && a.pool[0] != nullptr;
+    if (victims) {
         for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
-            stage_table[e] = -1;
+            routed[e] = 0;
         }
         __syncthreads();
-        if (threadIdx.x < g) {
-            stage_table[sel[threadIdx.x]] = threadIdx.x;
+    }
+    const int  kk     = k < 32 ? k : 32;
+    const int  n_ids  = n_tok * kk;
+    const bool packed = n_ids <= win_sel_ids_max;
+    for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
+        const int32_t e = ids[(i / kk) * stride + i % kk];
+        if (packed) {
+            s_ids[i] = e;
+        }
+        if (e >= 0 && e < n_expert) {
+            const int32_t t = table == nullptr ? -1 : table[e];
+            cls[e] = t >= 0 ? 1 : (t == hpcache_slot_hot ? 2 : 0);
+            if (victims) {
+                routed[e] = 1;
+            }
         }
     }
-    stage_copy(a, sel, g, zero_unused);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        g = hpcache_window_select(packed ? s_ids : ids, packed ? kk : stride, n_tok, kk, n_expert, hpcache_cls_hit{ cls },
+                hpcache_cls_hot{ cls }, cap < 32 ? cap : 32, mdl, s_sel);
+        for (int j = 0; j < g; ++j) {
+            sel[j] = s_sel[j];
+        }
+        sel[32] = g;
+        if (victims) {
+            int32_t vs[hpcache_admit_max];
+            hpcache_pick_victims(a, g, s_sel, [&](int e) { return e >= 0 && e < n_expert && routed[e] != 0; }, vs);
+            for (int j = 0; j < hpcache_admit_max; ++j) {
+                sel[33 + j] = j < g ? vs[j] : -1;
+            }
+        }
+    }
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+        stage_table[e] = -1;
+    }
+    __syncthreads();
+    if (threadIdx.x < g) {
+        stage_table[s_sel[threadIdx.x]] = threadIdx.x;
+    }
+}
+
+// the copy of a window's staged experts, the selection comes from pcie_window_select_kernel
+static __global__ void pcie_stage_window_kernel(const int32_t * sel, hpcache_stage_args a, bool zero_unused) {
+    stage_copy(a, sel, sel[32], zero_unused, a.cand_expert != nullptr ? sel + 33 : nullptr);
+}
+
+static void pcie_stage_window_launch(cudaStream_t stream, const int32_t * ids, int stride, int n_tok, const int32_t * table, int k,
+        int n_expert, int cap, const hpcache_win_model & mdl, int32_t * stage_table, int32_t * sel, const hpcache_stage_args & args,
+        bool zero_unused) {
+    pcie_window_select_kernel<<<1, 256, 0, stream>>>(ids, stride, n_tok, table, k, n_expert, cap, mdl, stage_table, sel, args);
+    const dim3 grid(unsigned(cap), unsigned(args.n_tensors), stage_z());
+    pcie_stage_window_kernel<<<grid, 256, 0, stream>>>(sel, args, zero_unused);
 }
 
 void hpcache_cuda_pcie_stage_window(void * stream, const int32_t * ids, int stride, int n_tok, const int32_t * table, int k,
-        int n_expert, int cap, const hpcache_win_model & mdl, int32_t * stage_table, const hpcache_stage_args & args, bool side,
-        bool zero_unused) {
-    const dim3 grid(unsigned(cap), unsigned(args.n_tensors), stage_z());
+        int n_expert, int cap, const hpcache_win_model & mdl, int32_t * stage_table, int32_t * sel, const hpcache_stage_args & args,
+        bool side, bool zero_unused) {
     if (!side) {
-        pcie_stage_window_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(ids, stride, n_tok, table, k, n_expert, cap, mdl, stage_table, args,
+        pcie_stage_window_launch((cudaStream_t) stream, ids, stride, n_tok, table, k, n_expert, cap, mdl, stage_table, sel, args,
                 zero_unused);
         return;
     }
@@ -1217,8 +1421,7 @@ void hpcache_cuda_pcie_stage_window(void * stream, const int32_t * ids, int stri
     }
     cudaEventRecord(stage_fork, (cudaStream_t) stream);
     cudaStreamWaitEvent(stage_stream, stage_fork, 0);
-    pcie_stage_window_kernel<<<grid, 256, 0, stage_stream>>>(ids, stride, n_tok, table, k, n_expert, cap, mdl, stage_table, args,
-            zero_unused);
+    pcie_stage_window_launch(stage_stream, ids, stride, n_tok, table, k, n_expert, cap, mdl, stage_table, sel, args, zero_unused);
     cudaEventRecord(stage_join, stage_stream);
 }
 

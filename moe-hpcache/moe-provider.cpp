@@ -37,7 +37,9 @@ namespace {
 std::vector<int> pick_compute_cpus(const std::string & cpu_list, int n_wanted) {
     std::vector<int> cpus;
     if (!cpu_list.empty()) {
-        std::stringstream ss(cpu_list);
+        std::string list = cpu_list;   // ':' too, since --moe-provider-args splits on ','
+        std::replace(list.begin(), list.end(), ':', ',');
+        std::stringstream ss(list);
         std::string item;
         while (std::getline(ss, item, ',')) {
             cpus.push_back(atoi(item.c_str()));
@@ -572,6 +574,24 @@ extern "C" MOE_HPCACHE_EXPORT const llama_moe_provider_api * llama_moe_provider_
         if (const char * e = getenv("HPCACHE_ADMIT_SLOTS")) {
             pool.admit_slots = atoi(e);
         }
+        if (!param("fetch_admit").empty()) {
+            pool.fetch_admit = atoi(param("fetch_admit").c_str()) != 0;
+        }
+        if (const char * e = getenv("HPCACHE_FETCH_ADMIT")) {
+            pool.fetch_admit = atoi(e) != 0;
+        }
+        if (!param("fetch_swaps").empty()) {
+            pool.fetch_swaps = atoi(param("fetch_swaps").c_str());
+        }
+        if (const char * e = getenv("HPCACHE_FETCH_SWAPS")) {
+            pool.fetch_swaps = atoi(e);
+        }
+        if (!param("fetch_score").empty()) {
+            pool.fetch_score = atoi(param("fetch_score").c_str()) != 0;
+        }
+        if (const char * e = getenv("HPCACHE_FETCH_SCORE")) {
+            pool.fetch_score = atoi(e) != 0;
+        }
         if (!param("stage_hot").empty()) {
             pool.stage_hot = atoi(param("stage_hot").c_str()) != 0;
         }
@@ -580,6 +600,9 @@ extern "C" MOE_HPCACHE_EXPORT const llama_moe_provider_api * llama_moe_provider_
         }
         if (!param("arena").empty()) {
             pool.arena = atoi(param("arena").c_str()) != 0;
+        }
+        if (!param("ple_ram").empty()) {
+            pool.ple_ram = atoi(param("ple_ram").c_str()) != 0;
         }
         if (provider->plan.expert_split.present) {
             const auto & split = provider->plan.expert_split;

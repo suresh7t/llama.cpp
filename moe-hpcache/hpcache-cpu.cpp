@@ -14,6 +14,26 @@ static const bool g_tm = getenv("HPCACHE_PHASES") != nullptr;
 static std::atomic<int64_t> g_m_runs{0}, g_m_groups{0}, g_m_pairs{0}, g_m_bytes{0}, g_m_gu{0}, g_m_q{0}, g_m_dn{0}, g_m_red{0}, g_m_call{0}, g_m_pre{0};
 // the time the threads spend waiting at the barriers after the gate/up and the down phase, summed over threads, ns
 static std::atomic<int64_t> g_m_wait_gu{0}, g_m_wait_dn{0};
+// per pool thread (HPCACHE_PHASES, windows): start lag after the publish, gate/up work, gate/up items, wait after gate/up, down work, wait after down; ns
+static std::atomic<int64_t> g_thr[32][6];
+// per window call, thread 0's view (HPCACHE_PHASES): gate/up phase and whole call, 5 us buckets up to 5 ms
+static std::atomic<int32_t> g_hist_gu[1001], g_hist_call[1001], g_hist_pe[1001];
+static void hist_add(std::atomic<int32_t> * h, int64_t ns) { h[std::min<int64_t>(ns / 5000, 1000)]++; }
+static void hist_print(const char * name, std::atomic<int32_t> * h) {
+    int64_t n = 0;
+    double sum = 0;
+    for (int i = 0; i <= 1000; ++i) { n += h[i].load(); sum += h[i].load() * (i * 5.0 + 2.5); }
+    if (n == 0) { return; }
+    const double qs[5] = { 0.10, 0.50, 0.90, 0.99, 0.999 };
+    double v[5] = {};
+    int64_t c = 0; int k = 0;
+    for (int i = 0; i <= 1000 && k < 5; ++i) { c += h[i].load(); while (k < 5 && c >= qs[k] * n) { v[k++] = i * 5.0 + 2.5; } }
+    const double med = v[1];
+    double over = 0;   // the time above 1.5x the median, summed and spread over all calls
+    for (int i = 0; i <= 1000; ++i) { const double x = i * 5.0 + 2.5; if (x > 1.5 * med) { over += h[i].load() * (x - med); } }
+    fprintf(stderr, "hpcache cpu pool, windows, %s per call us: mean %.0f p10 %.0f p50 %.0f p90 %.0f p99 %.0f p99.9 %.0f; above 1.5x median: %.1f us a call\n",
+            name, sum / n, v[0], v[1], v[2], v[3], v[4], over / n);
+}
 static std::atomic<int64_t> g_ph[8];
 #ifndef HPCACHE_UNLIKELY
 #if defined(__GNUC__) || defined(__clang__)
@@ -176,6 +196,13 @@ hpcache_cpu_pool::~hpcache_cpu_pool() {
                 g_m_gu.load() / 1e3 / n, g_m_q.load() / 1e3 / n, g_m_dn.load() / 1e3 / n, g_m_red.load() / 1e3 / n,
                 g_m_wait_gu.load() / 1e3 / n / n_threads, g_m_wait_dn.load() / 1e3 / n / n_threads,
                 double(g_m_bytes.load()) / double(g_m_gu.load() + g_m_dn.load()), double(g_m_gu.load() + g_m_dn.load()) / 1e3 / double(g_m_groups.load()));
+        hist_print("gate/up phase", g_hist_gu);
+        hist_print("pool call", g_hist_call);
+        hist_print("pool call per expert", g_hist_pe);
+        for (int i = 0; i < std::min(n_threads, 32); ++i) {
+            fprintf(stderr, "hpcache cpu pool, windows, thread %d per call: start lag %.1f us, gate/up work %.1f us (%.1f items), wait %.1f | down work %.1f wait %.1f us\n",
+                    i, g_thr[i][0] / 1e3 / n, g_thr[i][1] / 1e3 / n, g_thr[i][2] / n, g_thr[i][3] / 1e3 / n, g_thr[i][4] / 1e3 / n, g_thr[i][5] / 1e3 / n);
+        }
     }
     if (HPCACHE_UNLIKELY(g_cnt)) {
         int64_t n = 0, pairs = 0;
@@ -715,11 +742,13 @@ void hpcache_cpu_pool::execute_multi(task & t, int ith) {
 
     const int blocks_b = (int) ((n_ff + RB_GATE - 1) / RB_GATE);
     const int items_b  = t.n_groups * blocks_b;
+    int64_t my_items = 0;
     for (;;) {
         const int item = t.next_b.fetch_add(1, std::memory_order_relaxed);
         if (item >= items_b) {
             break;
         }
+        ++my_items;
         const int     g    = item / blocks_b;
         const int64_t row0 = int64_t(item % blocks_b) * RB_GATE;
         const int64_t row1 = std::min<int64_t>(row0 + RB_GATE, n_ff);
@@ -811,6 +840,14 @@ void hpcache_cpu_pool::execute_multi(task & t, int ith) {
     if (g_tm) {
         g_m_wait_gu += m2 - m1;
         g_m_wait_dn += m5 - m4;
+        if (ith < 32) {
+            g_thr[ith][0] += m0 - t.t_start;
+            g_thr[ith][1] += m1 - m0;
+            g_thr[ith][2] += my_items;
+            g_thr[ith][3] += m2 - m1;
+            g_thr[ith][4] += m4 - m3;
+            g_thr[ith][5] += m5 - m4;
+        }
     }
 
     for (int64_t r = ith * 64; r < n_out; r += int64_t(n_threads) * 64) {
@@ -827,6 +864,11 @@ void hpcache_cpu_pool::execute_multi(task & t, int ith) {
     }
     if (g_tm && ith == 0) {
         const int64_t m6 = now_ns();
+        if (t.n_tok <= 4) {   // decode windows only (prompt calls have tens of experts)
+            hist_add(g_hist_gu, m2 - m0);
+            hist_add(g_hist_call, m6 - m0);
+            hist_add(g_hist_pe, (m6 - m0) / std::max(1, t.n_groups));
+        }
         g_m_gu += m2 - m0;
         g_m_q += m3 - m2;
         g_m_dn += m5 - m3;

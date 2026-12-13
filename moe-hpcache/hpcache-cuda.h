@@ -76,6 +76,10 @@ void hpcache_cuda_g2_finish(void * stream, const hpcache_doorbell & db, const fl
 // a copy of host memory in the memory of a card, NULL on failure (the split table: a kernel that read it from the pinned
 // memory waited behind the PCIe copy of the experts for every block)
 int8_t * hpcache_cuda_upload(int device, const void * host, size_t bytes);
+// a synchronous copy of host memory into device memory that exists (only between steps)
+bool hpcache_cuda_upload_to(void * dst, const void * src, size_t bytes);
+// a synchronous copy of device memory to the host (diagnostics)
+bool hpcache_cuda_download(void * dst, const void * src, size_t bytes);
 
 static constexpr int hpcache_gtab_size = 2 * 33 * 33;
 static inline int hpcache_gtab_index(bool two, int hits, int misses) { return ((two ? 1 : 0) * 33 + hits) * 33 + misses; }
@@ -134,6 +138,9 @@ struct hpcache_swap_copy {
     void *       dst;
     size_t       bytes;
 };
+// allocates the chunk list once, for up to max_experts swapped experts per launch of n_tensors tensors of tensor_bytes each
+// (the largest per-expert sizes of any layer), so hpcache_cuda_swap_copy does not reallocate it during decode
+bool hpcache_cuda_swap_reserve(int device, const size_t * tensor_bytes, int n_tensors, int max_experts);
 // launches one kernel for all copies on the device's swap stream; false when it could not, then nothing was launched
 bool hpcache_cuda_swap_copy(int device, const hpcache_swap_copy * copies, int n);
 // true when the last launched copies have landed
@@ -165,12 +172,22 @@ struct hpcache_stage_args {
     void *       dst[4]    = {};     // staging slot 0 of each tensor
     // admission from staging: staged expert j < hpcache_admit_max is also written into pool slot admit_slot[j] of the layer's pool
     // tensors (pool[t] + slot * bytes[t]), and its id into admitted[j] (-1 when nothing was written). admit_slot and admitted are
-    // device addresses of mapped page-locked host memory, so the host changes the slots between steps without a new capture.
+    // device addresses, so the host changes the slots between steps without a new capture: admit_slot in device memory (uploaded
+    // between steps, read by every block of a stage kernel before its copy), admitted in mapped page-locked host memory.
     void *                   pool[4]    = {};        // slot 0 of each pool tensor, NULL: no admission
     const volatile int32_t * admit_slot = nullptr;   // hpcache_admit_max entries, -1: off
     volatile int32_t *       admitted   = nullptr;   // hpcache_admit_max entries
+    // fetch_admit (victim mode, cand_expert != NULL): admit_slot[c] is the c-th candidate victim slot (coldest first) and
+    // cand_expert[c] the expert it holds (-1 empty). Staged expert j goes into the next candidate whose expert the step does not
+    // route (so no kernel of the step reads that slot); admitted_slot[j] (mapped) records the slot, -1 none.
+    const int32_t *          cand_expert   = nullptr;   // device, hpcache_admit_max entries
+    volatile int32_t *       admitted_slot = nullptr;   // mapped, hpcache_admit_max entries
+    // fetch_score: beat[e] = how many of the candidates (coldest first) expert e may replace (its score beats theirs by the admission
+    // gain); a staged expert only takes a candidate c < beat[e]. NULL: every staged expert takes any candidate.
+    const uint8_t *          beat          = nullptr;   // device, one entry per expert of the layer
 };
-static constexpr int hpcache_admit_max = 2;
+// 8: every expert a window can stage (win_cap <= 8) can have an admit slot (fetch_admit); admit_slots picks how many a layer uses
+static constexpr int hpcache_admit_max = 8;
 
 // The experts of a window of n_tok tokens that table maps to a slot (table[e] >= 0), as one multi-token expert op: the distinct
 // slots in first-seen order are the n_u columns (the rest -1); out_ids[t * n_u + u] is the slot of column u for token t when token
@@ -282,9 +299,12 @@ HPCACHE_HD static inline int hpcache_window_select(const int32_t * ids, int stri
 // zero_unused: zero the slots past the staged ones. Needed only when the expert ops compute an unstaged expert as a slot with
 // weight 0 (miss id 0); with miss id -1 the matvec skips it and the slots are never read, so the zeroing (about 4.6 slots of
 // 3 tensors per layer, most of the grid) is skipped.
+// Two kernels: one block selects and writes the selection to sel (device, hpcache_stage_sel_n entries: the experts, the count at
+// [32], then in victim mode the pool slot of staged expert j at [33 + j]), then the copy kernel reads it.
+static constexpr int hpcache_stage_sel_n = 33 + 8;
 void hpcache_cuda_pcie_stage_window(void * stream, const int32_t * ids, int stride, int n_tok, const int32_t * table, int k,
-        int n_expert, int cap, const hpcache_win_model & mdl, int32_t * stage_table, const hpcache_stage_args & args, bool side,
-        bool zero_unused);
+        int n_expert, int cap, const hpcache_win_model & mdl, int32_t * stage_table, int32_t * sel, const hpcache_stage_args & args,
+        bool side, bool zero_unused);
 
 // Logits over a subset of the vocabulary to logits over all of it: out[t * n_vocab + ids[j]] = sub[t * n_sub + j], every other entry
 // -INFINITY. sub is [n_sub, n_tokens] and out [n_vocab, n_tokens], both F32 and contiguous, ids are n_sub distinct token ids.

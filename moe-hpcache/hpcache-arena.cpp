@@ -261,7 +261,7 @@ uint8_t * hpcache_arena::find(const std::string & name, size_t nbytes) const {
 }
 
 bool hpcache_arena::open(const std::string & first_shard, size_t max_bytes, size_t max_pinned, const pin_fn & pin_function,
-        const log_fn & log, std::string & error) {
+        const log_fn & log, std::string & error, const select_fn & select, const char * what) {
     release();
     pin = pin_function;
     const auto t0 = std::chrono::steady_clock::now();
@@ -281,7 +281,7 @@ bool hpcache_arena::open(const std::string & first_shard, size_t max_bytes, size
         for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
             tensor_info t;
             t.name = gguf_get_tensor_name(g, i);
-            t.layer = expert_layer(t.name);
+            t.layer = select ? select(t.name) : expert_layer(t.name);
             if (t.layer < 0) {
                 continue;
             }
@@ -294,7 +294,7 @@ bool hpcache_arena::open(const std::string & first_shard, size_t max_bytes, size
         sizes.push_back(file_size_of(shards[s]));
     }
     if (tensors.empty()) {
-        error = "no expert tensors in " + first_shard;
+        error = std::string("no ") + what + " tensors in " + first_shard;
         return false;
     }
 
@@ -319,7 +319,7 @@ bool hpcache_arena::open(const std::string & first_shard, size_t max_bytes, size
     }
     const size_t total = round_up(cursor, kGranule);
     if (total > max_bytes) {
-        error = "the expert weights need " + std::to_string(total >> 20) + " MiB, the arena is limited to " +
+        error = std::string("the ") + what + " weights need " + std::to_string(total >> 20) + " MiB, the arena is limited to " +
                 std::to_string(max_bytes >> 20) + " MiB";
         return false;
     }
@@ -375,8 +375,8 @@ bool hpcache_arena::open(const std::string & first_shard, size_t max_bytes, size
     }
     if (log) {
         char buf[256];
-        snprintf(buf, sizeof(buf), "arena: %zu expert tensors, %.2f GiB read in %.1f s (%.2f GB/s), %.2f GiB page-locked in %zu of %zu layers",
-                tensors.size(), double(total) / (1ull << 30), seconds, double(total) / 1e9 / std::max(seconds, 1e-9),
+        snprintf(buf, sizeof(buf), "arena: %zu %s tensors, %.2f GiB read in %.1f s (%.2f GB/s), %.2f GiB page-locked in %zu of %zu layers",
+                tensors.size(), what, double(total) / (1ull << 30), seconds, double(total) / 1e9 / std::max(seconds, 1e-9),
                 double(n_pinned_bytes) / (1ull << 30), pinned.size(), layer_ranges.size());
         log(buf);
     }

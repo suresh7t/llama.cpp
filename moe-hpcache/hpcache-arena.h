@@ -18,6 +18,8 @@ public:
     // pin(ptr, bytes, true) page-locks a range, pin(ptr, bytes, false) releases it; returns false on failure
     using pin_fn = std::function<bool(void *, size_t, bool)>;
     using log_fn = std::function<void(const std::string &)>;
+    // the group (layer) of a tensor in the region, -1 to leave it out
+    using select_fn = std::function<int(const std::string &)>;
 
     hpcache_arena() = default;
     ~hpcache_arena();
@@ -25,7 +27,9 @@ public:
     hpcache_arena & operator=(const hpcache_arena &) = delete;
 
     // first_shard: the "-00001-of-0000N.gguf" path (or a single file). max_bytes caps the region, pin may be empty.
-    bool open(const std::string & first_shard, size_t max_bytes, size_t max_pinned, const pin_fn & pin, const log_fn & log, std::string & error);
+    // select picks the tensors (default: the routed expert tensors, grouped by layer); what names them in the log.
+    bool open(const std::string & first_shard, size_t max_bytes, size_t max_pinned, const pin_fn & pin, const log_fn & log, std::string & error,
+            const select_fn & select = {}, const char * what = "expert");
 
     // the bytes of a tensor in the arena, nullptr when unknown or when nbytes does not match the file
     uint8_t * find(const std::string & name, size_t nbytes) const;
