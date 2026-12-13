@@ -59,11 +59,20 @@ struct hpcache_pool_options {
     bool        arena         = true;              // read the expert tensors from the GGUF into one page-locked region
     size_t      pin_bytes     = 0;                 // most that is page-locked, 0 = all of it
     size_t      arena_bytes   = 0;                 // cap of that region, 0 = the size of the expert weights
+    bool        ple_ram       = true;              // read the per-layer embedding table once into a region of our own,
+                                                   // instead of the model mapping reading its rows from disk on demand
     bool        spare_slot    = false;             // one unmapped slot per layer receives the copy, the victim stays mapped until it lands
     bool        stage_admit   = true;              // the stage kernels also write their first expert into an unmapped slot of the layer
                                                    // (its admit slot); the next admission round maps it when it beats the weakest
                                                    // resident expert, without a copy from the arena. stage_admit=0 or HPCACHE_STAGE_ADMIT=0: off
-    int         admit_slots   = 2;                 // admit slots per layer (1 or 2): the first staged experts that are kept (HPCACHE_ADMIT_SLOTS)
+    int         admit_slots   = 2;                 // admit slots per layer (1 to 8): the first staged experts that are kept (HPCACHE_ADMIT_SLOTS)
+    bool        fetch_admit   = false;             // Strata's way: every staged expert is kept, written by the stage kernel over the coldest
+                                                   // slot that the step does not route (no reserved admit slots, no score test), admission
+                                                   // runs every step, and the swaps are cut to fetch_swaps a round (fetch_admit=1 or
+                                                   // HPCACHE_FETCH_ADMIT=1)
+    int         fetch_swaps   = 2;                 // with fetch_admit: experts replaced per round by the swap kernel (HPCACHE_FETCH_SWAPS)
+    bool        fetch_score   = false;             // with fetch_admit: a staged expert only replaces a victim it beats by the admission gain
+                                                   // (the score test of the admit slots), and the swaps keep max_swaps (HPCACHE_FETCH_SCORE=1)
     bool        stage_hot     = true;              // the PCIe path stages the misses that the pool wants first (score above the weakest
                                                    // resident expert), so that admission takes them (HPCACHE_STAGE_HOT=0: the last misses in routing order)
     bool        grow          = true;              // at the first decode, add slots from the device memory that is still free
@@ -113,7 +122,8 @@ public:
         const volatile int32_t * pcie_frac = nullptr;   // device address of the share, read by the kernels
         const hpcache_stage_args * stage = nullptr;
         int32_t * stage_table = nullptr;   // window path: expert -> staging slot, -1 when not staged
-        int win_cap = 0;         // window path: most staged experts
+        int32_t * stage_sel = nullptr;     // window path: the selection (hpcache_stage_sel_n entries), select kernel -> copy kernel
+        int win_cap = 0;        // window path: most staged experts
         int32_t miss_id = 0;     // id of a missed expert in the pool ops: 0, or -1 when the matvec skips it
         int stamp_event = 0;     // event log: the event a stamp op records
         const ggml_tensor * g2_in = nullptr;   // second card: its input block, holds the sequence number
@@ -169,6 +179,8 @@ private:
     bool load_slot(layer & l, int slot, int e);
     void publish_pending();
     void init_arena();
+    void init_ple();
+    void attach_ple(ggml_tensor * root);
     // slot tables: copy a layer's table to the pinned mirror, and upload everything that changed in one copy
     void stage_table(layer & l);
     void flush_tables();
@@ -181,7 +193,8 @@ private:
     int      pcie_alias = -1;                   // 1 when the device address of the arena is its host address
     int64_t  n_pcie_experts = 0;
     int64_t  n_tail_skipped = 0;   // missed experts the CPU did not compute (tail_skip)
-    int32_t * d_stage_table = nullptr;          // device table of the staged experts of a window, shared by all layers
+    int32_t * d_stage_table = nullptr;          // device table of the staged experts of a window, shared by all layers,
+                                                // followed by the window's selection (stage_sel)
     int      stage_table_n = 0;
     int64_t  n_pcie_win_experts = 0;            // experts staged for windows of several tokens
     int64_t  n_pcie_win_windows = 0;
@@ -249,6 +262,8 @@ private:
     int64_t  g2_n = 0, g2_empty = 0, g2_m = 0, g2_graph_us = 0, g2_set_us = 0, g2_compute_us = 0, g2_get_us = 0;   // worker timing
     std::vector<std::pair<int, int>> profile;     // (layer, expert), ranked
     std::unique_ptr<hpcache_arena> arena;
+    std::unique_ptr<hpcache_arena> ple_arena;       // the per-layer embedding table (ple_ram)
+    bool     ple_attached = false;
     bool     arena_checked = false;
     int64_t  n_arena_tensors = 0;
     int      steps = 0;
@@ -276,7 +291,10 @@ private:
     void submit_swaps(const std::vector<pending_swap> & jobs);
     bool swap_sources(layer & l);
     bool    swap_kernel_busy = false;
+    bool    swap_reserved    = false;   // the swap kernel's chunk list is allocated at its worst-case size (submit_swaps)
     int64_t n_swap_kernel = 0, n_swap_copier = 0, n_swap_launches = 0;
+    // publish_pending's wait for the previous round's swap kernel: rounds with one in flight, still running, wait time
+    int64_t swk_waits = 0, swk_blocked = 0, swk_wait_us_sum = 0, swk_wait_us_max = 0;
     // stage_admit: per layer index il, [il * A, il * A + A) the admit slots the stage kernels write (-1 off), and
     // [adm_layers * A + il * A, ...) the experts they wrote (-1 none), A = hpcache_admit_max; mapped page-locked memory, written by
     // the host only between steps
@@ -284,7 +302,21 @@ private:
     void    mark_hot();
     int32_t * adm_host = nullptr;
     int32_t * adm_dev  = nullptr;
+    // a device copy of the admit slots ([0, adm_layers * A) of adm_host): a stage block read them over PCIe before its copy
+    // (~7 us), flush_tables uploads them when arm_admit changed them. NULL: the kernels read the mapped ones.
+    // Layout: adm_host (mapped) [0, LA) admit slots, [LA, 2 LA) admitted experts, [2 LA, 3 LA) their slots (fetch_admit);
+    // adm_slot_dev (device) and its host shadow adm_up [0, LA) admit slots or candidate victim slots, [LA, 2 LA) the candidates'
+    // experts (fetch_admit); LA = adm_layers * hpcache_admit_max
+    int32_t * adm_slot_dev = nullptr;
+    std::vector<int32_t> adm_up;
+    bool      adm_dirty    = false;
+    // fetch_score: per layer index, adm_beat_stride entries, the beat[] of hpcache_stage_args (device and host shadow)
+    static constexpr int adm_beat_stride = 1024;
+    uint8_t * adm_beat_dev = nullptr;
+    std::vector<uint8_t> adm_beat;
+    int       adm_beat_upto = 0;   // layer indices below this one are uploaded
     void    arm_admit(layer & l);
+    void    check_slots();
     void    admit_staged(std::vector<layer *> & touched);
     int64_t n_stage_seen = 0, n_stage_admitted = 0, n_stage_refused = 0;
     std::thread             copier;
