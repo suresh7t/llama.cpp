@@ -108,7 +108,7 @@ public:
 
     // run from the graph, on the stream of the CUDA backend
     void publish(void * stream, int il, const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * w);
-    void wait_merge(void * stream, ggml_tensor * dst);
+    void wait_merge(void * stream, int il, ggml_tensor * dst);
     // the stage arguments of layer il for a capture: the layer's own, with the pool tensors and the admit slot when admission is on
     hpcache_stage_args stage_args(int il, const hpcache_stage_args & base);
 

@@ -2755,9 +2755,25 @@ ggml_tensor * hpcache_decoder::build_layer(const llama_moe_layer_request & req) 
     return finish(hit, ggml_add(req.ctx, hit, ggml_reshape_2d(req.ctx, merged, n_embd, 1)));
 }
 
+// A layer whose dense weights are not on a GPU runs the ops of the provider on the CPU backend, which has no stream.
+// Stop with a clear message: no abort, as ggml's abort handler forks gdb on a process of tens of GiB.
+[[noreturn]] static void exit_no_stream(const char * op, int il) {
+    static std::atomic<bool> once{false};
+    if (!once.exchange(true)) {
+        fprintf(stderr, "\nmoe-hpcache: error: the %s op of layer %d ran on a backend without a stream: the layer is not on a GPU.\n"
+                "moe-hpcache: every MoE layer must be on the GPU. Free device memory (a smaller -c or -ub, draft tensors off the GPU)"
+                " or set -ngl. Look for 'offloaded N/M layers' in the log.\n", op, il);
+        fflush(stderr);
+        std::_Exit(1);
+    }
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));   // another thread exits the process
+    }
+}
+
 void hpcache_decoder::publish(void * s, int il, const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * w) {
     if (s == nullptr) {
-        GGML_ABORT("moe-hpcache: the publish op ran on a backend without a stream");
+        exit_no_stream("publish", il);
     }
     stream.store(s);
     if (device.load() < 0) {
@@ -2773,9 +2789,9 @@ void hpcache_decoder::publish(void * s, int il, const ggml_tensor * x, const ggm
             (int) (x->nb[1] / sizeof(float)), (int) (ids->nb[1] / sizeof(int32_t)), (int) (w->nb[2] / sizeof(float)));
 }
 
-void hpcache_decoder::wait_merge(void * s, ggml_tensor * dst) {
+void hpcache_decoder::wait_merge(void * s, int il, ggml_tensor * dst) {
     if (s == nullptr) {
-        GGML_ABORT("moe-hpcache: the wait op ran on a backend without a stream");
+        exit_no_stream("wait", il);
     }
     HPCACHE_TRACE("wait_merge enqueued");
     hpcache_cuda_wait_merge(s, db, (float *) dst->data, (int) dst->ne[1]);
@@ -2884,7 +2900,7 @@ static void pcie_w_cb(ggml_tensor * dst, int, int, void * userdata) {
 
 static void wait_merge_cb(ggml_tensor * dst, int, int, void * userdata) {
     auto * c = static_cast<hpcache_decoder::op_ctx *>(userdata);
-    c->decoder->wait_merge(custom_get_stream(dst), dst);
+    c->decoder->wait_merge(custom_get_stream(dst), c->il, dst);
 }
 
 #ifdef HPCACHE_EVENT_LOG
