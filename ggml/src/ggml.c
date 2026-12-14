@@ -6346,7 +6346,9 @@ struct ggml_tensor * ggml_custom_4d(
     struct ggml_custom_op_params params = {
         /*.fun      =*/ fun,
         /*.n_tasks  =*/ n_tasks,
-        /*.userdata =*/ userdata
+        /*.flags    =*/ 0,
+        /*.userdata =*/ userdata,
+        /*.stream   =*/ NULL
     };
     ggml_set_op_params(result, &params, sizeof(params));
 
@@ -6375,7 +6377,9 @@ struct ggml_tensor * ggml_custom_inplace(
     struct ggml_custom_op_params params = {
         /*.fun      =*/ fun,
         /*.n_tasks  =*/ n_tasks,
-        /*.userdata =*/ userdata
+        /*.flags    =*/ 0,
+        /*.userdata =*/ userdata,
+        /*.stream   =*/ NULL
     };
     ggml_set_op_params(result, &params, sizeof(params));
 

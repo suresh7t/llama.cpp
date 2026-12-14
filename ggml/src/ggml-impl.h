@@ -238,8 +238,8 @@ struct ggml_map_custom3_op_params {
 struct ggml_custom_op_params {
     ggml_custom_op_t fun;
     int              n_tasks;
+    int              flags;  // in the padding after n_tasks, so the struct stays within GGML_INTERNAL_OP_PARAMS
     void           * userdata;
-    int              flags;
     void           * stream; // set by the backend right before fun is called
 };
 

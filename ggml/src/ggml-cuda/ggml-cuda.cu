@@ -2640,7 +2640,13 @@ static void * ggml_backend_cuda_custom_get_stream(const ggml_tensor * tensor) {
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_CUSTOM:
-            ggml_cuda_op_custom(ctx, dst);
+            if (ggml_internal_op_id(dst) != nullptr) {
+                if (!ggml_cuda_op_internal(ctx, dst)) {
+                    return false;
+                }
+            } else {
+                ggml_cuda_op_custom(ctx, dst);
+            }
             break;
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -2999,11 +3005,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
             break;
-        case GGML_OP_CUSTOM:
-            if (!ggml_cuda_op_internal(ctx, dst)) {
-                return false;
-            }
-            break;
         default:
             return false;
     }
@@ -3319,9 +3320,10 @@ static int ggml_cuda_graph_chunk_size_env() {
 }
 
 // custom ops run on their own streams and join in a later node, a cut in between would end the capture with unjoined work
+// (internal ops run on the backend stream and do not count)
 static int ggml_cuda_graph_chunk_size(const ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        if (cgraph->nodes[i]->op == GGML_OP_CUSTOM) {
+        if (cgraph->nodes[i]->op == GGML_OP_CUSTOM && ggml_internal_op_id(cgraph->nodes[i]) == nullptr) {
             return 0;
         }
     }
@@ -4592,6 +4594,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_LOG:
             return true;
         case GGML_OP_CUSTOM: {
+            if (ggml_internal_op_id(op) != nullptr) {
+                return ggml_cuda_internal_op_supported(op);
+            }
             ggml_custom_op_params params;
             memcpy(&params, op->op_params, sizeof(params));
             return (params.flags & GGML_CUSTOM_OP_FLAG_BACKEND_STREAM) != 0;
@@ -4762,8 +4767,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
-        case GGML_OP_CUSTOM:
-            return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
             return false;
