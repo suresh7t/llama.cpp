@@ -23,6 +23,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <sched.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -32,8 +33,61 @@
 
 namespace {
 
+#if !defined(_WIN32)
+// "0-3,8,10-11" -> 0 1 2 3 8 10 11
+std::vector<int> parse_cpu_list(const std::string & text) {
+    std::vector<int> cpus;
+    std::stringstream ss(text);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (item.empty() || item[0] < '0' || item[0] > '9') {
+            continue;
+        }
+        const size_t dash = item.find('-');
+        const int lo = atoi(item.c_str());
+        const int hi = dash == std::string::npos ? lo : atoi(item.c_str() + dash + 1);
+        for (int c = lo; c <= hi; ++c) {
+            cpus.push_back(c);
+        }
+    }
+    return cpus;
+}
+
+std::string read_sys_line(const std::string & path) {
+    std::ifstream f(path);
+    std::string line;
+    std::getline(f, line);
+    return line;
+}
+
+struct linux_core {
+    std::vector<int> cpus;      // logical processors of the core, ascending
+    long long        max_khz;   // 0 when unknown
+};
+
+// The physical cores of the online processors from sysfs, ordered by their first logical processor.
+std::vector<linux_core> linux_cores() {
+    std::vector<linux_core> cores;
+    const std::string base = "/sys/devices/system/cpu/cpu";
+    for (const int c : parse_cpu_list(read_sys_line("/sys/devices/system/cpu/online"))) {
+        std::string siblings = read_sys_line(base + std::to_string(c) + "/topology/core_cpus_list");
+        if (siblings.empty()) {
+            siblings = read_sys_line(base + std::to_string(c) + "/topology/thread_siblings_list");
+        }
+        std::vector<int> cpus = parse_cpu_list(siblings);
+        if (cpus.empty() || cpus.front() != c) {
+            continue;   // not the first processor of its core, or no topology
+        }
+        const std::string khz = read_sys_line(base + std::to_string(c) + "/cpufreq/cpuinfo_max_freq");
+        cores.push_back({ std::move(cpus), khz.empty() ? 0 : atoll(khz.c_str()) });
+    }
+    return cores;
+}
+#endif
+
 // The processors of the spinning CPU threads: cpu_list when given, otherwise the first logical processor of each of the last
 // n_wanted physical cores (core 0 takes most interrupts, the GPU driver's included). Empty when the topology is unknown.
+// On Linux only processors in the process's affinity mask count, and the fastest cores come first (P-cores of a hybrid CPU).
 std::vector<int> pick_compute_cpus(const std::string & cpu_list, int n_wanted) {
     std::vector<int> cpus;
     if (!cpu_list.empty()) {
@@ -69,7 +123,29 @@ std::vector<int> pick_compute_cpus(const std::string & cpu_list, int n_wanted) {
     const int n = std::min<int>(n_wanted, (int) first.size());
     cpus.assign(first.end() - n, first.end());
 #else
-    (void) n_wanted;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        return cpus;
+    }
+    std::vector<std::pair<long long, int>> ranked;   // max clock, first allowed processor of the core
+    for (const linux_core & core : linux_cores()) {
+        for (const int c : core.cpus) {
+            if (c < CPU_SETSIZE && CPU_ISSET(c, &allowed)) {
+                ranked.push_back({ core.max_khz, c });
+                break;
+            }
+        }
+    }
+    // fastest first, then the highest processor, as on Windows
+    std::sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) {
+        return a.first != b.first ? a.first > b.first : a.second > b.second;
+    });
+    const int n = std::min<int>(n_wanted, (int) ranked.size());
+    for (int i = 0; i < n; ++i) {
+        cpus.push_back(ranked[i].second);
+    }
+    std::sort(cpus.begin(), cpus.end());
 #endif
     return cpus;
 }
@@ -81,7 +157,8 @@ int logical_cpus() {
     GetSystemInfo(&si);
     return (int) si.dwNumberOfProcessors;
 #else
-    return 0;
+    const long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int) n : 0;
 #endif
 }
 
@@ -100,7 +177,7 @@ int physical_cores() {
     }
     return n;
 #else
-    return 0;
+    return (int) linux_cores().size();
 #endif
 }
 
