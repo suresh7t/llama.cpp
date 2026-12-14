@@ -7,6 +7,11 @@
 #include <cstdio>
 #include <cstring>
 
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sched.h>
+#endif
+
 static std::atomic<int64_t> g_ns_b{0}, g_ns_c{0}, g_ns_d{0}, g_runs{0};
 // HPCACHE_PHASES: time summed over all threads: 0 wake delay, 1 gate/up, 2 wait, 3 quantize, 4 wait, 5 down, 6 wait, 7 reduce
 static const bool g_tm = getenv("HPCACHE_PHASES") != nullptr;
@@ -146,9 +151,47 @@ bool hpcache_reserve_compute_cpus(const std::vector<int> & cpus, std::string & m
     msg += "; the other threads on the remaining " + std::to_string(rest.size());
     return true;
 #else
-    (void) cpus;
-    msg = "";
-    return false;
+    // Linux has no process default CPU set: move every thread that exists now to the rest, new threads inherit it
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        msg = "sched_getaffinity failed";
+        return false;
+    }
+    cpu_set_t rest = allowed;
+    for (const int c : cpus) {
+        if (c < 0 || c >= CPU_SETSIZE || !CPU_ISSET(c, &allowed)) {
+            msg = "processor " + std::to_string(c) + " is not available";
+            return false;
+        }
+        CPU_CLR(c, &rest);
+    }
+    const int n_rest = CPU_COUNT(&rest);
+    if (n_rest == 0) {
+        msg = "no processor left for the other threads";
+        return false;
+    }
+    if (sched_setaffinity(0, sizeof(rest), &rest) != 0) {
+        msg = "sched_setaffinity failed";
+        return false;
+    }
+    DIR * dir = opendir("/proc/self/task");
+    if (dir != nullptr) {
+        while (const dirent * e = readdir(dir)) {
+            const pid_t tid = (pid_t) atoi(e->d_name);
+            if (tid > 0) {
+                sched_setaffinity(tid, sizeof(rest), &rest);   // a thread that exits meanwhile fails, that is fine
+            }
+        }
+        closedir(dir);
+    }
+    g_compute_cpus = cpus;
+    msg = "CPU threads on processors";
+    for (const int c : cpus) {
+        msg += " " + std::to_string(c);
+    }
+    msg += "; the other threads on the remaining " + std::to_string(n_rest);
+    return true;
 #endif
 }
 
@@ -167,8 +210,17 @@ int hpcache_pin_compute_thread(int ith) {
     }
     return c;
 #else
-    (void) ith;
-    return -1;
+    if (ith < 0 || ith >= (int) g_compute_cpus.size()) {
+        return -1;
+    }
+    const int c = g_compute_cpus[ith];
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(c, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+        return -1;
+    }
+    return c;
 #endif
 }
 

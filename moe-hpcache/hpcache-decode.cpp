@@ -20,6 +20,7 @@
 #    pragma comment(lib, "dxgi.lib")
 #else
 #    include <dlfcn.h>
+#    include <sched.h>
 #endif
 
 static bool trace_enabled() {
@@ -3454,7 +3455,25 @@ static int pin_worker_thread() {
     }
     return core;
 #else
-    return -1;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        return -1;
+    }
+    int core = CPU_SETSIZE - 1;
+    while (core >= 0 && !CPU_ISSET(core, &allowed)) {
+        --core;
+    }
+    if (core < 0) {
+        return -1;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(core, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+        return -1;
+    }
+    return core;
 #endif
 }
 
