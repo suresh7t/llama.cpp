@@ -1203,13 +1203,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
-    // many short rows (m large, k small, n == 1): the one-warp-per-row path of the CUDA mat-vec kernel
+    // many short rows (m large, k small, n <= 4): the one-warp-per-row path of the CUDA mat-vec kernel
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_F16}) {
-        for (int64_t m : {2048, 2050, 10240}) {
-            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 1, 320, {1, 1}, {1, 1}));
+        for (int n : {1, 2, 3, 4, 5}) {
+            for (int64_t m : {2048, 2050, 10240}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 320, {1, 1}, {1, 1}));
+            }
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2050, n, 512, {3, 2}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2050, n, 130, {3, 1}, {2, 1}));
         }
-        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2050, 1, 512, {3, 2}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2050, 1, 130, {3, 1}, {2, 1}));
     }
 
     // testing very large N
@@ -1479,6 +1481,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
     // the same with a row stride longer than the row
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1003, 1, 192, {1, 1}, {1, 1}, {0, 1, 2, 3}, 256));
+
+    // long BF16 rows, few of them (the 16-byte-load mat-vec kernel), with channels and samples
+    for (int n : {1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  100, n,  4104, {3, 2}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   64, n,  8192, {3, 1}, {2, 1}));
+    }
 
     // BF16 is absent from base_types: add the 3 standard non-contig permutations explicitly
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 16,  1, 256, {2, 3}, {1, 1}, {0, 2, 1, 3}));
@@ -1983,6 +1991,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // BF16 mat-vec of few long rows and of many short rows (hyper-connection projections), 1-4 tokens
+    for (int n : {1, 2, 4}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   320, n, 10240, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 10240, n,   320, {1, 1}, {1, 1}));
+        // 8 matrices (52 MB): larger than L2, so the weights come from DRAM as in a model
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   320, n, 10240, {8, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 10240, n,   320, {8, 1}, {1, 1}));
+    }
 
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
     for (int n : {1, 2, 4, 8}) {

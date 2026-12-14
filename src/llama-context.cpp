@@ -939,6 +939,11 @@ bool llama_context::sched_shareable() const {
         }
     }
 
+    // a fused MTP draft graph runs while the target graph still uses its buffers
+    if (sched_events) {
+        return false;
+    }
+
     // pipeline parallelism keeps several copies of the split inputs in flight
     return !cparams.pipeline_parallel;
 }
@@ -3320,9 +3325,9 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
-    // a MoE provider adds its own staging, publish and merge nodes to every layer
+    // a MoE provider adds its own staging, publish and merge nodes to every layer, and about 40 nodes per token of a window (up to 32 tokens)
     if (model.moe_provider() != nullptr) {
-        res += 256u * model.hparams.n_layer();
+        res += (256u + 40u * std::min<uint32_t>(cparams.n_ubatch, 32u)) * model.hparams.n_layer();
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

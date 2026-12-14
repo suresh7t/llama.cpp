@@ -1861,6 +1861,76 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+// the qwen4exp build_hc_mix chain as the model builds it (fused hc_pre path):
+// rms_norm -> mul(gamma) -> mul_mat(down|inject) -> scale(1/hc) -> silu -> mul_mat(up) -> hc_pre_gated
+// mm_only keeps just the two matvecs, so full minus mm_only is the cost of the glue ops
+struct test_hc_mix_chain : public test_dsv4_hc {
+    const int64_t   n_embd;
+    const int64_t   n_lr;
+    const int64_t   n_tokens;
+    const ggml_type type_w;
+    const bool      mm_only;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX_CHAIN";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_embd, n_lr, n_tokens, type_w, mm_only);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 1e-3; // bf16 weights, the CPU also rounds the activations to bf16
+    }
+
+    test_hc_mix_chain(int64_t n_embd = 2560, int64_t n_lr = 320, int64_t n_tokens = 1,
+            ggml_type type_w = GGML_TYPE_BF16, bool mm_only = false)
+        : n_embd(n_embd), n_lr(n_lr), n_tokens(n_tokens), type_w(type_w), mm_only(mm_only) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc_dim = hc * n_embd;
+
+        // merged hc_down rows then hc_inject rows, as create_merged loads them
+        ggml_tensor * w_di = ggml_new_tensor_2d(ctx, type_w, hc_dim, n_lr + hc);
+        ggml_set_name(w_di, "w_down_inject");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, type_w, n_lr, hc_dim);
+        ggml_set_name(w_up, "w_up");
+
+        if (mm_only) {
+            ggml_tensor * xn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc_dim, n_tokens);
+            ggml_set_name(xn, "x");
+            ggml_tensor * lo_inject = ggml_mul_mat(ctx, w_di, xn);
+            ggml_tensor * lo = ggml_view_2d(ctx, lo_inject, n_lr, n_tokens, lo_inject->nb[1], 0);
+            out = ggml_mul_mat(ctx, w_up, lo);
+            ggml_set_name(out, "out");
+            return out;
+        }
+
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w_norm, "w_norm");
+
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_norm);
+        xn = ggml_reshape_2d(ctx, xn, hc_dim, n_tokens);
+
+        ggml_tensor * lo_inject = ggml_mul_mat(ctx, w_di, xn);
+        lo_inject = ggml_scale(ctx, lo_inject, 1.0f / (float) hc);
+        ggml_tensor * lo = ggml_view_2d(ctx, lo_inject, n_lr, n_tokens, lo_inject->nb[1], 0);
+        lo = ggml_silu(ctx, lo);
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+
+        out = ggml_dsv4_hc_pre_gated(ctx,
+                ggml_reshape_3d(ctx, xn,   n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SQR
 struct test_sqr : public test_case {
     const ggml_type type;
@@ -4004,6 +4074,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
     }
+    for (int64_t n_tokens : {1, 2, 5}) {
+        test_cases.emplace_back(new test_hc_mix_chain(2560, 320, n_tokens));
+        test_cases.emplace_back(new test_hc_mix_chain(64, 16, n_tokens, GGML_TYPE_F32));
+    }
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
     test_cases.emplace_back(new test_dsv4_hc_post(128, 257));
@@ -5058,6 +5132,12 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
         test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true, true, false)); // Qwen4-35B-A3B, sigmoid -> scale gate chain
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
+    }
+
+    // Qwen4-Exp build_hc_mix at decode and MTP round widths: full chain vs the two matvecs alone
+    for (int64_t n_tokens : {1, 2}) {
+        test_cases.emplace_back(new test_hc_mix_chain(2560, 320, n_tokens));
+        test_cases.emplace_back(new test_hc_mix_chain(2560, 320, n_tokens, GGML_TYPE_BF16, true));
     }
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here

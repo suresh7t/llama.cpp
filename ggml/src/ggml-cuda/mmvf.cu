@@ -552,10 +552,10 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
 // a block of nw*32 threads (nw = ceil(ncols/64)), every thread holds at most one pair of the row, each warp is summed with the xor
 // tree, the nw sums go to the lanes 0..nw-1 of one warp (the other lanes hold 0) and are summed with the xor tree again. Here one warp
 // does that for a whole row: it reduces its nw chunks of 32 pairs one after the other with the same tree.
-template <typename T, int warps_per_block, int nw>
+template <typename T, int warps_per_block, int nw, int ncols_dst>
 static __global__ void mul_mat_vec_f_short(
         const T * x_ptr, const float * y_ptr, float * dst_ptr,
-        const int ncols2, const int nrows, const int stride_row,
+        const int ncols2, const int nrows, const int stride_row, const int stride_col_y2, const int stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -576,14 +576,17 @@ static __global__ void mul_mat_vec_f_short(
     const float2 * y2 = (const float2 *) (y_ptr + int64_t(sample_dst)*stride_sample_y + channel_dst*stride_channel_y);
     float * dst = dst_ptr + int64_t(sample_dst)*stride_sample_dst + channel_dst*stride_channel_dst;
 
-    // all the loads first, so that they are in flight together
+    // all the loads first, so that they are in flight together; the row is read once for all the columns of y
     float2 xv[nw];
-    float2 yv[nw];
+    float2 yv[ncols_dst][nw];
 #pragma unroll
     for (int w = 0; w < nw; ++w) {
         const int col2 = w*warp_size + lane;
         xv[w] = make_float2(0.0f, 0.0f);
-        yv[w] = make_float2(0.0f, 0.0f);
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            yv[c][w] = make_float2(0.0f, 0.0f);
+        }
         if (col2 < ncols2) {
             if constexpr (std::is_same_v<T, float>) {
                 xv[w] = ((const float2 *) x)[col2];
@@ -591,25 +594,130 @@ static __global__ void mul_mat_vec_f_short(
                 const nv_bfloat162 t = ((const nv_bfloat162 *) x)[col2];
                 xv[w] = make_float2(__bfloat162float(t.x), __bfloat162float(t.y));
             }
-            yv[w] = y2[col2];
+#pragma unroll
+            for (int c = 0; c < ncols_dst; ++c) {
+                yv[c][w] = y2[c*stride_col_y2 + col2];
+            }
         }
     }
 
     ggml_cuda_pdl_lc();
-    float fin  = 0.0f;
-    float last = 0.0f;
+    if constexpr (ncols_dst > 1) {
+        // a window of tokens: one xor tree per column over the lane sums (the bit-exact order below costs nw trees per column)
 #pragma unroll
-    for (int w = 0; w < nw; ++w) {
-        float sum = 0.0f;
-        sum = fmaf(xv[w].x, yv[w].x, sum);
-        sum = fmaf(xv[w].y, yv[w].y, sum);
-        sum = warp_reduce_sum<warp_size>(sum);
-        last = sum;
-        fin  = lane == w ? sum : fin;
+        for (int c = 0; c < ncols_dst; ++c) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < nw; ++w) {
+                sum = fmaf(xv[w].x, yv[c][w].x, sum);
+                sum = fmaf(xv[w].y, yv[c][w].y, sum);
+            }
+            sum = warp_reduce_sum<warp_size>(sum);
+            if (lane == 0) {
+                dst[c*stride_col_dst + row] = sum;
+            }
+        }
+        return;
     }
-    const float res = nw > 1 ? warp_reduce_sum<warp_size>(fin) : last;
-    if (lane == 0) {
-        dst[row] = res;
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        float fin  = 0.0f;
+        float last = 0.0f;
+#pragma unroll
+        for (int w = 0; w < nw; ++w) {
+            float sum = 0.0f;
+            sum = fmaf(xv[w].x, yv[c][w].x, sum);
+            sum = fmaf(xv[w].y, yv[c][w].y, sum);
+            sum = warp_reduce_sum<warp_size>(sum);
+            last = sum;
+            fin  = lane == w ? sum : fin;
+        }
+        const float res = nw > 1 ? warp_reduce_sum<warp_size>(fin) : last;
+        if (lane == 0) {
+            dst[c*stride_col_dst + row] = res;
+        }
+    }
+}
+
+// Long BF16 rows, few of them (the down projections of the hyper-connections, 10240 x 320): one block per row as above, but every
+// thread reads 8 values (16 bytes) per load and several loads are in flight, so a few hundred blocks keep the DRAM busy. The
+// mul_mat_vec_f loop reads 4 bytes per thread per iteration, which leaves it latency bound for this shape.
+template <int ncols_dst, int block_size, int unroll>
+static __global__ void __launch_bounds__(block_size)
+    mul_mat_vec_bf16_long(
+        const nv_bfloat16 * x_ptr, const float * y_ptr, float * dst_ptr,
+        const int ncols8, const int stride_row, const int stride_col_y, const int stride_col_dst,
+        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const int channel_dst = blockIdx.y;
+    const int sample_dst  = blockIdx.z;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+
+    const uint4 * x = (const uint4 *) (x_ptr + int64_t(sample_x)*stride_sample_x + channel_x*stride_channel_x + int64_t(row)*stride_row);
+    const float4 * y = (const float4 *) (y_ptr + int64_t(sample_dst)*stride_sample_y + channel_dst*stride_channel_y);
+    float * dst = dst_ptr + int64_t(sample_dst)*stride_sample_dst + channel_dst*stride_channel_dst;
+
+    ggml_cuda_pdl_sync();
+    float sumf[ncols_dst] = {0.0f};
+    for (int c0 = tid; c0 < ncols8; c0 += unroll*block_size) {
+        uint4 xv[unroll];
+#pragma unroll
+        for (int u = 0; u < unroll; ++u) {
+            const int c = c0 + u*block_size;
+            xv[u] = c < ncols8 ? x[c] : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int u = 0; u < unroll; ++u) {
+            const int c = c0 + u*block_size;
+            if (c >= ncols8) {
+                break;
+            }
+            const nv_bfloat162 * xb = (const nv_bfloat162 *) &xv[u];
+            float2 xf[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xf[i] = __bfloat1622float2(xb[i]);
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float4 y0 = y[j*(stride_col_y/4) + 2*c + 0];
+                const float4 y1 = y[j*(stride_col_y/4) + 2*c + 1];
+                sumf[j] = fmaf(xf[0].x, y0.x, sumf[j]);
+                sumf[j] = fmaf(xf[0].y, y0.y, sumf[j]);
+                sumf[j] = fmaf(xf[1].x, y0.z, sumf[j]);
+                sumf[j] = fmaf(xf[1].y, y0.w, sumf[j]);
+                sumf[j] = fmaf(xf[2].x, y1.x, sumf[j]);
+                sumf[j] = fmaf(xf[2].y, y1.y, sumf[j]);
+                sumf[j] = fmaf(xf[3].x, y1.z, sumf[j]);
+                sumf[j] = fmaf(xf[3].y, y1.w, sumf[j]);
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+
+    __shared__ float buf[ncols_dst][block_size/warp_size];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const float s = warp_reduce_sum<warp_size>(sumf[j]);
+        if (tid % warp_size == 0) {
+            buf[j][tid / warp_size] = s;
+        }
+    }
+    __syncthreads();
+    if (tid < warp_size) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            float s = tid < block_size/warp_size ? buf[j][tid] : 0.0f;
+            s = warp_reduce_sum<warp_size>(s);
+            if (tid == 0) {
+                dst[j*stride_col_dst + row] = s;
+            }
+        }
     }
 }
 
@@ -707,8 +815,28 @@ void launch_mul_mat_vec_f_cuda(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
+    // long BF16 rows, few of them: see mul_mat_vec_bf16_long
+    if constexpr (ncols_dst <= MMVF_SHORT_MAX_COLS && !is_multi_token_id && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float> && std::is_same_v<T, nv_bfloat16>) {
+        static const bool long_rows_enabled = getenv("GGML_CUDA_MMVF_NO_LONG") == nullptr;
+        const bool aligned = (uintptr_t) x % 16 == 0 && (uintptr_t) y % 16 == 0 && stride_row % 8 == 0 && stride_col_y % 4 == 0 &&
+            stride_channel_x % 8 == 0 && stride_sample_x % 8 == 0 && stride_channel_y % 4 == 0 && stride_sample_y % 4 == 0;
+        if (long_rows_enabled && ids == nullptr && !has_fusion && aligned && ncols % 8 == 0 && ncols >= 4096 && nrows <= 1024 &&
+                warp_size == 32) {
+            constexpr int bs = 256;
+            constexpr int un = 4;   // loads in flight per thread
+            const dim3 block_nums_l(nrows, nchannels_dst, nsamples_or_ntokens);
+            const ggml_cuda_kernel_launch_params launch_params_l = {block_nums_l, dim3(bs, 1, 1), 0, stream};
+            ggml_cuda_kernel_launch(mul_mat_vec_bf16_long<ncols_dst, bs, un>, launch_params_l,
+                x, y, dst, int(ncols/8), int(stride_row), int(stride_col_y), int(stride_col_dst),
+                channel_ratio_fd, int(stride_channel_x), int(stride_channel_y), int(stride_channel_dst),
+                sample_ratio_fd, int(stride_sample_x), int(stride_sample_y), int(stride_sample_dst));
+            return;
+        }
+    }
+
     // many short rows (the up projections of the hyper-connections, 320 x 10240): see mul_mat_vec_f_short
-    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float> && (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)) {
+    // also for a few columns of y (the tokens of a speculative decoding window): the row is read once for all of them
+    if constexpr (ncols_dst <= MMVF_SHORT_MAX_COLS && !is_multi_token_id && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float> && (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)) {
         static const bool short_rows_enabled = getenv("GGML_CUDA_MMVF_NO_SHORT") == nullptr;
         if (short_rows_enabled && ids == nullptr && !has_fusion && ncols <= 512 && nrows >= 2048 && warp_size == 32) {
             constexpr int warps_per_block = 4;
@@ -718,8 +846,8 @@ void launch_mul_mat_vec_f_cuda(
             // nw: the number of 32-thread chunks of a row, the block size mul_mat_vec_f would use
             const auto launch_short = [&](auto nw_c) {
                 constexpr int nw = decltype(nw_c)::value;
-                ggml_cuda_kernel_launch(mul_mat_vec_f_short<T, warps_per_block, nw>, launch_params_s,
-                    x, y, dst, int(ncols/2), int(nrows), int(stride_row),
+                ggml_cuda_kernel_launch(mul_mat_vec_f_short<T, warps_per_block, nw, ncols_dst>, launch_params_s,
+                    x, y, dst, int(ncols/2), int(nrows), int(stride_row), int(stride_col_y/2), int(stride_col_dst),
                     channel_ratio_fd, int(stride_channel_x), int(stride_channel_y), int(stride_channel_dst),
                     sample_ratio_fd, int(stride_sample_x), int(stride_sample_y), int(stride_sample_dst));
             };
@@ -1224,6 +1352,11 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
             return ne11 <= MMVF_MAX_BATCH_SIZE;
         case GGML_TYPE_BF16:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+                // many short rows: mul_mat_vec_f_short reads each row once for all the columns, MMF tiles waste most of their work
+                if (ne11 <= MMVF_SHORT_MAX_COLS && src0_ne[0] <= 512 && src0_ne[1] >= 2048 && warp_size == 32 &&
+                        getenv("GGML_CUDA_MMVF_NO_SHORT") == nullptr) {
+                    return true;
+                }
                 // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
                 if (src0_small && !src0_mmf) {
                     return ne11 <= MMVF_MAX_BATCH_SIZE;
