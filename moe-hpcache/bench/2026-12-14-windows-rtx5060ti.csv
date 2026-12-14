@@ -1,0 +1,17 @@
+config,prompt,run,gen_tok_s,prompt_tok_s
+hpcache_mtp1,story,1,54.3,27.8
+hpcache_mtp1,code,1,57.1,31.4
+hpcache_mtp1,story,2,55.4,31.1
+hpcache_mtp1,code,2,55.8,27.2
+hpcache_mtp0,story,1,42.9,36.9
+hpcache_mtp0,code,1,43.3,41.1
+hpcache_mtp0,story,2,43.1,32.3
+hpcache_mtp0,code,2,42.6,38.2
+stock_mtp1,story,1,17.9,15.9
+stock_mtp1,code,1,19.1,15.2
+stock_mtp1,story,2,18.0,15.9
+stock_mtp1,code,2,19.2,15.7
+stock_mtp0,story,1,16.7,18.2
+stock_mtp0,code,1,17.6,18.2
+stock_mtp0,story,2,17.4,18.7
+stock_mtp0,code,2,17.6,18.5
