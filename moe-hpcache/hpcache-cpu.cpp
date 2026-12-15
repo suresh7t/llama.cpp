@@ -1,4 +1,5 @@
 #include "hpcache-cpu.h"
+#include "hpcache-iq256.h"
 
 #include <algorithm>
 #include <cmath>
@@ -268,7 +269,8 @@ hpcache_cpu_pool::~hpcache_cpu_pool() {
                     100.0 * g_tok_hist[1].load() / n, 100.0 * g_tok_hist[2].load() / n, 100.0 * g_tok_hist[3].load() / n,
                     100.0 * g_tok_hist[4].load() / n,
                     100.0 * (g_tok_hist[5].load() + g_tok_hist[6].load() + g_tok_hist[7].load()) / n, 100.0 * g_tok_hist[8].load() / n,
-                    (long long) g_tok_multi.load(), hpcache_iq512_dot(GGML_TYPE_IQ3_XXS) != nullptr ? "AVX-512 on" : "off");
+                    (long long) g_tok_multi.load(), hpcache_iq512_dot(GGML_TYPE_IQ3_XXS) != nullptr ? "AVX-512 on" :
+                    hpcache_iq256_dot(GGML_TYPE_IQ3_XXS) != nullptr ? "AVX-VNNI on" : "off");
             fprintf(stderr, "hpcache cpu pool, calls by tokens:");
             for (int k = 1; k <= 32; ++k) {
                 if (g_tok_calls[k].load() > 0) {
@@ -297,6 +299,31 @@ hpcache_cpu_pool::~hpcache_cpu_pool() {
 #else
 #define HPCACHE_VNNI
 #endif
+
+#if defined(__GNUC__)
+#define HPCACHE_AVXVNNI __attribute__((target("avx2,fma,f16c,avxvnni")))
+#else
+#define HPCACHE_AVXVNNI
+#endif
+
+// AVX-VNNI (VEX, 256-bit): Alder Lake and later client cores, which have no AVX-512
+static bool cpu_has_avxvnni() {
+#if defined(__GNUC__)
+    return __builtin_cpu_supports("avxvnni");
+#else
+    int info[4];
+    __cpuid(info, 0);
+    if (info[0] < 7) {
+        return false;
+    }
+    __cpuidex(info, 1, 0);
+    if ((info[2] & (1 << 27)) == 0 || (_xgetbv(0) & 0x6) != 0x6) {   // OSXSAVE, XMM/YMM state
+        return false;
+    }
+    __cpuidex(info, 7, 1);
+    return (info[0] & (1 << 4)) != 0;
+#endif
+}
 
 // AVX512 VNNI with 256-bit vectors, the state of ZMM registers must be enabled by the OS too
 static bool cpu_has_vnni() {
@@ -417,6 +444,54 @@ HPCACHE_VNNI static void dot_q2_0_q8_0_vnni(int n, float * s, size_t, const void
             const __m256i yq = _mm256_loadu_si256((const __m256i *) y[2 * i + k].qs);
             const __m256i zero = _mm256_setzero_si256();
             const __m256i sum = _mm256_sub_epi32(_mm256_dpbusd_epi32(zero, q, yq), _mm256_dpbusd_epi32(zero, ones8, yq));
+
+            const float d1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(y[2 * i + k].d)));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(d0 * d1), _mm256_cvtepi32_ps(sum), acc);
+        }
+    }
+
+    const __m128 lo = _mm256_castps256_ps128(acc);
+    const __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 r = _mm_add_ps(lo, hi);
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_shuffle_ps(r, r, 1));
+    *s = _mm_cvtss_f32(r);
+}
+
+// the same with the VEX encoded vpdpbusd of AVX-VNNI, for CPUs without AVX-512
+HPCACHE_AVXVNNI static void dot_q2_0_q8_0_avxvnni(int n, float * s, size_t, const void * vx, size_t, const void * vy, size_t, int) {
+    struct blk2 { uint16_t d; uint8_t qs[16]; };
+    struct blk8 { uint16_t d; int8_t  qs[32]; };
+    const blk2 * x = static_cast<const blk2 *>(vx);
+    const blk8 * y = static_cast<const blk8 *>(vy);
+    const int nb = n / 64;
+
+    const __m256i idx  = _mm256_setr_epi8(0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3, 0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3);
+    const __m256i m0   = _mm256_setr_epi8(3,0,0,0,3,0,0,0,3,0,0,0,3,0,0,0, 3,0,0,0,3,0,0,0,3,0,0,0,3,0,0,0);
+    const __m256i ones8  = _mm256_set1_epi8(1);
+
+    // byte n of an expanded half is at position n%4 of its group, so the four masks select
+    // the fields 0..3 of the replicated byte
+    const __m256i f0 = m0;
+    const __m256i f1 = _mm256_setr_epi8(0,3,0,0,0,3,0,0,0,3,0,0,0,3,0,0, 0,3,0,0,0,3,0,0,0,3,0,0,0,3,0,0);
+    const __m256i f2 = _mm256_setr_epi8(0,0,3,0,0,0,3,0,0,0,3,0,0,0,3,0, 0,0,3,0,0,0,3,0,0,0,3,0,0,0,3,0);
+    const __m256i f3 = _mm256_setr_epi8(0,0,0,3,0,0,0,3,0,0,0,3,0,0,0,3, 0,0,0,3,0,0,0,3,0,0,0,3,0,0,0,3);
+
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const __m128i bits = _mm_loadu_si128((const __m128i *) x[i].qs);
+        const float d0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x[i].d)));
+
+        for (int k = 0; k < 2; ++k) {
+            const __m128i src = k == 0 ? bits : _mm_srli_si128(bits, 8);
+            const __m256i rep = _mm256_shuffle_epi8(_mm256_set_m128i(_mm_srli_si128(src, 4), src), idx);
+            const __m256i q = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_and_si256(rep, f0), _mm256_and_si256(_mm256_srli_epi16(rep, 2), f1)),
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(rep, 4), f2), _mm256_and_si256(_mm256_srli_epi16(rep, 6), f3)));
+
+            const __m256i yq = _mm256_loadu_si256((const __m256i *) y[2 * i + k].qs);
+            const __m256i zero = _mm256_setzero_si256();
+            const __m256i sum = _mm256_sub_epi32(_mm256_dpbusd_avx_epi32(zero, q, yq), _mm256_dpbusd_avx_epi32(zero, ones8, yq));
 
             const float d1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(y[2 * i + k].d)));
             acc = _mm256_fmadd_ps(_mm256_set1_ps(d0 * d1), _mm256_cvtepi32_ps(sum), acc);
@@ -556,7 +631,8 @@ bool hpcache_cpu_pool::describe(hpcache_expert_desc & d, ggml_type gate, ggml_ty
         *e.xq_bytes = ggml_row_size(t->vec_dot_type, e.n);
 #if defined(__x86_64__) || defined(_M_X64)
         if (e.type == GGML_TYPE_Q2_0 && cpu_has_avx2()) {
-            *e.dot = (cpu_has_vnni() && !getenv("HPCACHE_NO_VNNI")) ? dot_q2_0_q8_0_vnni : dot_q2_0_q8_0_avx2;
+            const bool vnni = !getenv("HPCACHE_NO_VNNI");
+            *e.dot = vnni && cpu_has_vnni() ? dot_q2_0_q8_0_vnni : vnni && cpu_has_avxvnni() ? dot_q2_0_q8_0_avxvnni : dot_q2_0_q8_0_avx2;
             if (e.n % 64 == 0 && t->vec_dot_type == GGML_TYPE_Q8_0 && cpu_has_vbmi_vnni() && !getenv("HPCACHE_NO_VBMI")) {
                 g_q8_0_from_float = q->from_float;
                 *e.dot   = dot_q2_0_q8_0_ymm;
@@ -568,15 +644,25 @@ bool hpcache_cpu_pool::describe(hpcache_expert_desc & d, ggml_type gate, ggml_ty
     }
     // the multi-token rows take the q8_K activations that ggml's dot of these types takes
     if (get_traits(gate)->vec_dot_type == GGML_TYPE_Q8_K && get_traits(up)->vec_dot_type == GGML_TYPE_Q8_K) {
-        d.gate_multi = hpcache_iq512_dot(gate);
-        d.up_multi   = hpcache_iq512_dot(up);
+        const auto multi = [](ggml_type t) {
+            const hpcache_multi_dot_t f = hpcache_iq512_dot(t);
+            return f != nullptr ? f : hpcache_iq256_dot(t);
+        };
+        d.gate_multi = multi(gate);
+        d.up_multi   = multi(up);
         if (d.gate_multi == nullptr || d.up_multi == nullptr) {
             d.gate_multi = d.up_multi = nullptr;
         }
-        // one token: faster than ggml's AVX2 dot for the IQ2 types (single thread, i7-11700F: 0.17-0.18 against 0.19-0.21 us
-        // a row), level for IQ3_S and slower for IQ3_XXS (0.26 against 0.22), so only when gate and up are both IQ2
-        const auto iq2 = [](ggml_type t) { return t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S; };
-        d.multi_one = d.gate_multi != nullptr && iq2(gate) && iq2(up) && getenv("HPCACHE_NO_IQ512_ONE") == nullptr;
+        // one token, single thread, from DRAM, against ggml's AVX2 dot:
+        // - AVX-512 (i7-11700F): faster for the IQ2 types (0.17-0.18 against 0.19-0.21 us a row), level for IQ3_S, slower
+        //   for IQ3_XXS (0.26 against 0.22), so only when gate and up are both IQ2
+        // - AVX-VNNI (i7-14700): faster for IQ3_S (0.31 against 0.37), slower for IQ3_XXS and the IQ2 types (0.84-0.89x),
+        //   so only when gate and up are both IQ3_S
+        const bool avx512 = hpcache_iq512_dot(gate) != nullptr;
+        const auto one = [avx512](ggml_type t) {
+            return avx512 ? (t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S) : t == GGML_TYPE_IQ3_S;
+        };
+        d.multi_one = d.gate_multi != nullptr && one(gate) && one(up) && getenv("HPCACHE_NO_IQ512_ONE") == nullptr;
     }
     return true;
 }

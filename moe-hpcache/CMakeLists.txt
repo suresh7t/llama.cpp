@@ -38,6 +38,8 @@ if (GGML_CUDA)
             hpcache-cpu.h
             hpcache-iq512.cpp
             hpcache-iq512.h
+            hpcache-iq256.cpp
+            hpcache-iq256.h
             hpcache-decode.cpp
             hpcache-decode.h
             hpcache-draft-head.cpp
@@ -67,6 +69,8 @@ if (HPCACHE_WITH_CUDA)
     if (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
         set_source_files_properties(hpcache-iq512.cpp PROPERTIES COMPILE_OPTIONS
             "-mavx2;-mfma;-mf16c;-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vpopcntdq")
+        # the same rows for AVX2 + AVX-VNNI without AVX-512 (Alder Lake and later client cores)
+        set_source_files_properties(hpcache-iq256.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
     endif()
     # benchmark event log, see hpcache-metrics.h; off unless asked for, the stamps and the logger are not compiled
     option(HPCACHE_EVENT_LOG "moe-hpcache: build the event log for benchmarks" OFF)
