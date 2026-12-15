@@ -481,9 +481,10 @@ static bool estimate_working_memory(const char *                 model,
     llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
     try {
         uint32_t n_ctx_train = 0;
+        uint32_t n_layers_skip = 0;
         const auto memory =
-            common_get_device_memory_data(model, &model_params, &context_params, backend_devices, n_layers,
-                                          n_ctx_train, n_expert, GGML_LOG_LEVEL_ERROR);
+            common_get_device_memory_data(std::vector<std::string>{ model }, &model_params, &context_params, backend_devices, n_layers,
+                                          n_layers_skip, n_ctx_train, n_expert, GGML_LOG_LEVEL_ERROR);
         if (memory.size() != backend_devices.size() + 1 || (sample.context_tokens == 0 && n_ctx_train == 0)) {
             throw std::runtime_error("could not estimate the full model context");
         }
@@ -514,9 +515,10 @@ static bool estimate_working_memory(const char *                 model,
             model_params.devices = selected;
             model_params.n_gpu_layers = -1;
             uint32_t gpu_n_ctx_train = 0;
+            uint32_t gpu_n_layers_skip = 0;
             const auto gpu_memory =
-                common_get_device_memory_data(model, &model_params, &context_params, backend_devices, n_layers,
-                                              gpu_n_ctx_train, n_expert, GGML_LOG_LEVEL_ERROR);
+                common_get_device_memory_data(std::vector<std::string>{ model }, &model_params, &context_params, backend_devices, n_layers,
+                                              gpu_n_layers_skip, gpu_n_ctx_train, n_expert, GGML_LOG_LEVEL_ERROR);
             if (gpu_memory.size() != 2 || backend_devices.size() != 1 || backend_devices[0] != device.dev) {
                 throw std::runtime_error("could not estimate full context on a GPU");
             }
