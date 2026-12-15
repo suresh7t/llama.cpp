@@ -9,6 +9,7 @@
 
 #ifdef HPCACHE_CUDA
 #include <cuda_runtime.h>
+#include "hpcache-cuda.h"
 #endif
 
 #include "fit.h"
@@ -750,6 +751,10 @@ struct host_arena_result {
     size_t      registered_bytes  = 0;   // what the backend accepted
     size_t      recommended_bytes = 0;   // min(experts, registered)
     double      h2d_gbps          = 0.0;
+    // the GPU lane of an expert on the PCIe path, under CPU load (see probe_stage)
+    int         stage_cpu_threads = 0;
+    double      stage_fixed_us    = 0.0;
+    double      stage_us_per_expert = 0.0;
 };
 
 static size_t available_ram_bytes() {
@@ -782,9 +787,91 @@ static void region_free(void * p, size_t bytes) {
 }
 
 #ifdef HPCACHE_CUDA
+// The GPU lane cost of an expert on the PCIe path. The provider's copy kernel moves g experts (every tensor of one expert of a
+// layer, group_bytes) out of the locked region while n_threads CPU threads stream from another part of it, as the CPU expert
+// pool does during decode: the two share the DRAM, and an idle-machine copy rate is too optimistic. The median time of each
+// g = 1..4 is fitted as fixed + g * per expert.
+static void probe_stage(uint8_t * base, size_t registered, size_t group_bytes, int device, int n_threads, host_arena_result & r) {
+    const int    max_g  = 4;
+    const size_t bytes  = group_bytes / 16 * 16;
+    const size_t stride = (group_bytes + 4095) / 4096 * 4096;
+    const size_t span   = registered / 2;   // the copies read the first half, the CPU threads the second
+    const size_t n_pos  = span / stride;
+    if (bytes == 0 || n_pos < size_t(max_g) * 16) {
+        return;
+    }
+    void * dst = nullptr;
+    if (cudaMalloc(&dst, size_t(max_g) * bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    size_t tensor_bytes = bytes;
+    if (!hpcache_cuda_swap_reserve(device, &tensor_bytes, 1, max_g)) {
+        cudaFree(dst);
+        return;
+    }
+
+    std::atomic<bool>     stop{false};
+    std::atomic<uint64_t> sink{0};
+    std::vector<std::thread> cpu;
+    for (int t = 0; t < n_threads; ++t) {
+        cpu.emplace_back([&, t] {
+            const size_t part = span / size_t(n_threads) / 64 * 64;
+            const uint64_t * p = reinterpret_cast<const uint64_t *>(base + span + size_t(t) * part);
+            uint64_t s = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                for (size_t i = 0; i < part / 8; i += 8) {   // one load per cache line
+                    s += p[i];
+                }
+            }
+            sink += s;
+        });
+    }
+
+    const int reps = 40;
+    std::vector<std::vector<double>> us(max_g + 1);
+    size_t next = 0;
+    bool ok = true;
+    for (int rep = -4; rep < reps && ok; ++rep) {   // four rounds of warm-up
+        for (int g = 1; g <= max_g && ok; ++g) {
+            hpcache_swap_copy copies[max_g];
+            for (int j = 0; j < g; ++j) {
+                next = (next + 7919) % n_pos;   // fresh memory every copy, as with missed experts
+                copies[j] = { base + next * stride, static_cast<uint8_t *>(dst) + size_t(j) * bytes, bytes };
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            ok = hpcache_cuda_swap_copy(device, copies, g) && hpcache_cuda_swap_wait();
+            const double t = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            if (rep >= 0) {
+                us[g].push_back(t);
+            }
+        }
+    }
+    stop = true;
+    for (auto & t : cpu) {
+        t.join();
+    }
+    cudaFree(dst);
+    cudaGetLastError();
+    if (!ok) {
+        return;
+    }
+
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (int g = 1; g <= max_g; ++g) {
+        std::sort(us[g].begin(), us[g].end());
+        const double y = us[g][us[g].size() / 2];
+        sx += g; sy += y; sxx += g * g; sxy += g * y;
+    }
+    const double n = max_g;
+    r.stage_us_per_expert = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+    r.stage_fixed_us      = std::max(0.0, (sy - r.stage_us_per_expert * sx) / n);
+    r.stage_cpu_threads   = n_threads;
+}
+
 // The probe runs before any backend queries device memory: a CUDA context on a second GPU (a display card on a narrow
 // link) makes registrations of this size fail, and the compute process does not create one for the arena either.
-static host_arena_result probe_host_arena(size_t expert_bytes, size_t headroom) {
+static host_arena_result probe_host_arena(size_t expert_bytes, size_t group_bytes, int stage_threads, size_t headroom) {
     host_arena_result result;
     result.slice_bytes = size_t(256) << 20;
     result.headroom    = headroom;
@@ -886,6 +973,9 @@ static host_arena_result probe_host_arena(size_t expert_bytes, size_t headroom) 
             cudaStreamDestroy(stream);
         }
         cudaFree(dev_buf);
+        if (usable && stage_threads >= 0) {
+            probe_stage(base, registered, group_bytes, best, stage_threads, result);
+        }
     }
     for (size_t off = 0; off < registered; off += result.slice_bytes) {
         cudaHostUnregister(base + off);
@@ -902,7 +992,7 @@ static host_arena_result probe_host_arena(size_t expert_bytes, size_t headroom) 
     return result;
 }
 #else
-static host_arena_result probe_host_arena(size_t, size_t headroom) {
+static host_arena_result probe_host_arena(size_t, size_t, int, size_t headroom) {
     host_arena_result result;
     result.headroom = headroom;
     result.error    = "built without CUDA";
@@ -917,6 +1007,8 @@ struct expert_split_result {
     double pcie_gb_per_s = 0.0;
     double pcie_frac = 0.0;
     int    pcie_max = 0;
+    double gpu_us_per_pcie_expert = 0.0;   // 0 when the stage probe did not run
+    double stage_fixed_us = 0.0;
 };
 
 static expert_split_result derive_split(const std::vector<device_result> & devices, const expert_sample & sample,
@@ -940,6 +1032,12 @@ static expert_split_result derive_split(const std::vector<device_result> & devic
     r.pcie_frac = std::min(0.8, std::max(0.1, r.pcie_gb_per_s / (r.pcie_gb_per_s + r.cpu_gb_per_s)));
     // about half of the routed experts miss the pool: the most the GPU path has to hold
     r.pcie_max = std::min(6, std::max(2, int(std::ceil(double(sample.n_used) * 0.55 * r.pcie_frac))));
+    // the probe copies experts of the sample layer; the lane model takes the mean expert of the model
+    if (sample.group_bytes > 0 && sample.expert_slots > 0) {
+        const double mean_bytes = double(sample.expert_bytes) / double(sample.expert_slots);
+        r.gpu_us_per_pcie_expert = arena.stage_us_per_expert * mean_bytes / double(sample.group_bytes);
+    }
+    r.stage_fixed_us = arena.stage_fixed_us;
     r.valid = true;
     return r;
 }
@@ -1021,12 +1119,17 @@ static bool write_json(const char *                       path,
         << "\"registered_bytes\": " << arena.registered_bytes << ", "
         << "\"recommended_bytes\": " << arena.recommended_bytes << ", "
         << "\"h2d_gb_per_s\": " << arena.h2d_gbps << ", "
+        << "\"stage_cpu_threads\": " << arena.stage_cpu_threads << ", "
+        << "\"stage_fixed_us\": " << arena.stage_fixed_us << ", "
+        << "\"stage_us_per_expert\": " << arena.stage_us_per_expert << ", "
         << "\"error\": \"" << json_escape(arena.error) << "\"},\n";
     if (split.valid) {
         out << "  \"expert_split\": {\"cpu_gb_per_s\": " << split.cpu_gb_per_s << ", "
             << "\"pcie_gb_per_s\": " << split.pcie_gb_per_s << ", "
             << "\"pcie_frac\": " << split.pcie_frac << ", "
-            << "\"pcie_max\": " << split.pcie_max << "},\n";
+            << "\"pcie_max\": " << split.pcie_max << ", "
+            << "\"gpu_us_per_pcie_expert\": " << split.gpu_us_per_pcie_expert << ", "
+            << "\"stage_fixed_us\": " << split.stage_fixed_us << "},\n";
     }
     out << "  \"parallel_sample_ms\": " << parallel_ms << ",\n  \"devices\": [\n";
     for (size_t i = 0; i < devices.size(); ++i) {
@@ -1079,8 +1182,9 @@ int main(int argc, char ** argv) {
     double       pool_fraction = 0.83;
     double       arena_headroom_gib = 12.0;
     bool         probe_arena = true;
+    int          stage_threads = 6;
     std::vector<std::string> only_devices;
-    static const char * usage = "usage: %s -m model.gguf [-o hpcache-calibration.json] [-ctx tokens|128kib] [-ctk f16|q5_0] [-ctv f16|q5_0] [-kvf 0.0-1.0] [-pool-frac 0.5-0.95] [-dev name[,name]] [-arena-headroom-gib N] [-no-arena]\n";
+    static const char * usage = "usage: %s -m model.gguf [-o hpcache-calibration.json] [-ctx tokens|128kib] [-ctk f16|q5_0] [-ctv f16|q5_0] [-kvf 0.0-1.0] [-pool-frac 0.5-0.95] [-dev name[,name]] [-arena-headroom-gib N] [-no-arena] [-stage-threads N]\n";
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             model = argv[++i];
@@ -1115,6 +1219,9 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "-arena-headroom-gib") == 0 && i + 1 < argc) {
             arena_headroom_gib = atof(argv[++i]);
+        } else if (strcmp(argv[i], "-stage-threads") == 0 && i + 1 < argc) {
+            // CPU threads that stream from DRAM while the GPU lane is timed, as the CPU expert pool does; -1 skips it
+            stage_threads = atoi(argv[++i]);
         } else if (strcmp(argv[i], "-no-arena") == 0) {
             probe_arena = false;
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
@@ -1167,7 +1274,7 @@ int main(int argc, char ** argv) {
     }
     host_arena_result arena;
     if (probe_arena) {
-        arena = probe_host_arena(sample.expert_bytes, size_t(arena_headroom_gib * double(1ull << 30)));
+        arena = probe_host_arena(sample.expert_bytes, sample.group_bytes, stage_threads, size_t(arena_headroom_gib * double(1ull << 30)));
     }
 #ifdef GGML_BACKEND_DL
     ggml_backend_load_all();
@@ -1243,6 +1350,10 @@ int main(int argc, char ** argv) {
     if (split.valid) {
         printf("calibration: expert split: CPU %.1f GB/s, PCIe %.1f GB/s -> GPU share %.2f, up to %d experts per layer\n",
                split.cpu_gb_per_s, split.pcie_gb_per_s, split.pcie_frac, split.pcie_max);
+        if (split.gpu_us_per_pcie_expert > 0.0) {
+            printf("calibration: GPU lane: %.0f us per PCIe expert (%.0f us fixed), with %d CPU threads streaming\n",
+                   split.gpu_us_per_pcie_expert, split.stage_fixed_us, arena.stage_cpu_threads);
+        }
     }
     if (arena.measured) {
         printf("calibration: host arena: %.2f GiB registered of %.2f GiB probed (RAM available %.2f GiB, headroom %.2f GiB), "

@@ -134,6 +134,7 @@ common_moe_hpcache_plan common_moe_hpcache_parse_plan(const common_json & plan) 
         result.expert_split.pcie_gb_per_s = split.value("pcie_gb_per_s", 0.0);
         result.expert_split.pcie_frac = split.value("pcie_frac", 0.0);
         result.expert_split.pcie_max = split.value("pcie_max", 0);
+        result.expert_split.gpu_us_per_pcie_expert = split.value("gpu_us_per_pcie_expert", 0.0);
     }
 
     require_plan_field("schema_version", result.schema_version == 1);

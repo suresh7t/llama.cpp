@@ -81,6 +81,7 @@ struct common_moe_hpcache_expert_split {
     double pcie_gb_per_s = 0.0;
     double pcie_frac = 0.0;
     int    pcie_max = 0;
+    double gpu_us_per_pcie_expert = 0.0;   // the GPU lane's cost of an expert on the PCIe path, 0 when not measured
 };
 
 struct common_moe_hpcache_plan {
