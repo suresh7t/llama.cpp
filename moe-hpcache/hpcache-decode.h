@@ -206,7 +206,18 @@ private:
     // the split of the missed experts of a layer between the CPU and the PCIe path, from a model of the three lanes
     // (HPCACHE_GTAB=0 uses the share instead, HPCACHE_LANE_MODEL=c3_0,c3_h,c3_g,cc_0,cc_e,c2_0,c2_e sets the model)
     void fill_gtab();
+    void build_gtab();
     bool gtab_on = false;
+    // the lane model, in us: first card (fixed, per pool hit, per PCIe expert), CPU (fixed, per expert), second card
+    double lane_c3[3] = { 74.0, 9.0, 81.0 };
+    double lane_cc[2] = { 17.0, 83.0 };
+    double lane_c2[2] = { 132.0, 22.0 };
+    // the CPU lane is fitted to this machine: least squares of serve() time against CPU experts, single-token layers only
+    // (HPCACHE_LANE_FIT=0 or HPCACHE_LANE_MODEL keeps the model fixed)
+    bool lane_fit = false;
+    std::atomic<int64_t> lane_n{0}, lane_x{0}, lane_y{0}, lane_xx{0}, lane_xy{0};
+    int64_t lane_last_decode = 0;
+    void refit_cpu_lane();
     float    share_now = 0.55f;
     int64_t  adapt_last_decode = 0, adapt_last_serve = 0;
     unsigned long long adapt_last_wait_ns = 0;

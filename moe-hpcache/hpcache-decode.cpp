@@ -3294,8 +3294,17 @@ void hpcache_decoder::serve(uint32_t seq) {
         memset(db.y, 0, size_t(db.n_embd) * size_t(ntok) * sizeof(float));
     }
 
-    serve_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_start).count();
+    const int64_t dt = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_start).count();
+    serve_us += dt;
     n_serve++;
+    if (lane_fit && ntok == 1) {
+        const int64_t x = n_cpu_experts;
+        lane_n.fetch_add(1, std::memory_order_relaxed);
+        lane_x.fetch_add(x, std::memory_order_relaxed);
+        lane_y.fetch_add(dt, std::memory_order_relaxed);
+        lane_xx.fetch_add(x * x, std::memory_order_relaxed);
+        lane_xy.fetch_add(x * dt, std::memory_order_relaxed);
+    }
 
     HPCACHE_LOG(ring_cpu, HPE_CPU_STOP, seq, il, counts);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -3822,21 +3831,27 @@ void hpcache_decoder::fill_gtab() {
     if (!gtab_on) {
         return;
     }
-    double c3[3] = { 74.0, 9.0, 81.0 };    // first card: fixed, per pool hit, per PCIe expert
-    double cc[2] = { 17.0, 83.0 };          // CPU: fixed, per expert
-    double c2[2] = { 132.0, 22.0 };         // second card: fixed, per expert (when it has experts)
+    const char * fit = getenv("HPCACHE_LANE_FIT");
+    lane_fit = fit == nullptr || atoi(fit) != 0;
     if (const char * m = getenv("HPCACHE_LANE_MODEL")) {
-        sscanf(m, "%lf,%lf,%lf,%lf,%lf,%lf,%lf", &c3[0], &c3[1], &c3[2], &cc[0], &cc[1], &c2[0], &c2[1]);
+        sscanf(m, "%lf,%lf,%lf,%lf,%lf,%lf,%lf", &lane_c3[0], &lane_c3[1], &lane_c3[2], &lane_cc[0], &lane_cc[1], &lane_c2[0], &lane_c2[1]);
+        lane_fit = false;
     }
+    build_gtab();
+    log(GGML_LOG_LEVEL_INFO, "PCIe share per layer from a model of the lanes, " + std::to_string(opts.pcie_max) + " experts at most" +
+            (lane_fit ? ", the CPU lane fitted at run time" : ""));
+}
+
+void hpcache_decoder::build_gtab() {
     for (int two = 0; two < 2; ++two) {
         for (int hits = 0; hits <= 32; ++hits) {
             for (int miss = 0; miss <= 32; ++miss) {
                 int best_g = 0;
                 double best = 1e30;
                 for (int g = 0; g <= std::min(miss, opts.pcie_max); ++g) {
-                    const double t3 = c3[0] + c3[1] * hits + c3[2] * g;
-                    const double tc = cc[0] + cc[1] * (miss - g);
-                    const double t2 = two ? c2[0] + c2[1] * 2 : 0.0;   // two experts on the second card, about the mean
+                    const double t3 = lane_c3[0] + lane_c3[1] * hits + lane_c3[2] * g;
+                    const double tc = lane_cc[0] + lane_cc[1] * (miss - g);
+                    const double t2 = two ? lane_c2[0] + lane_c2[1] * 2 : 0.0;   // two experts on the second card, about the mean
                     const double t = std::max(t3, std::max(tc, t2));
                     if (t < best) {
                         best = t;
@@ -3847,7 +3862,37 @@ void hpcache_decoder::fill_gtab() {
             }
         }
     }
-    log(GGML_LOG_LEVEL_INFO, "PCIe share per layer from a model of the lanes, " + std::to_string(opts.pcie_max) + " experts at most");
+}
+
+// Runs between steps (device synced, followers idle): the host table and its device copy change together.
+void hpcache_decoder::refit_cpu_lane() {
+    const int64_t steps = n_decode.load();
+    if (steps - lane_last_decode < 32 || lane_n.load() < 256) {
+        return;
+    }
+    lane_last_decode = steps;
+    const double n = double(lane_n.exchange(0)), sx = double(lane_x.exchange(0)), sy = double(lane_y.exchange(0));
+    const double sxx = double(lane_xx.exchange(0)), sxy = double(lane_xy.exchange(0));
+    const double den = n * sxx - sx * sx;
+    if (den <= n * n * 0.25) {   // the expert count barely varies, the slope is not known
+        return;
+    }
+    const double per = (n * sxy - sx * sy) / den;
+    const double fixed = std::max(0.0, (sy - per * sx) / n);
+    if (per < 5.0 || per > 500.0 || std::fabs(per - lane_cc[1]) < 0.05 * lane_cc[1]) {
+        return;
+    }
+    lane_cc[0] = fixed;
+    lane_cc[1] = per;
+    build_gtab();
+    if (gtab_dev != nullptr && !hpcache_cuda_upload_to((void *) gtab_dev, (const void *) db.gtab, hpcache_gtab_size)) {
+        log(GGML_LOG_LEVEL_ERROR, "lane model: copy of the split table to the card failed, the share is used");
+        gtab_on = false;
+        return;
+    }
+    char buf[160];
+    snprintf(buf, sizeof(buf), "lane model: CPU lane %.0f us + %.1f us per expert (fitted on %.0f layers)", fixed, per, n);
+    log(GGML_LOG_LEVEL_INFO, buf);
 }
 
 void hpcache_decoder::adapt_share() {
@@ -3917,6 +3962,9 @@ void hpcache_decoder::end() {
 
     if (opts.pcie && opts.pcie_adapt && !gtab_on && n_pcie_experts > 0 && db.block != nullptr) {
         adapt_share();
+    }
+    if (gtab_on && lane_fit) {
+        refit_cpu_lane();
     }
     // the second calibration, for the drift of the clocks; it takes close to 100 ms, so it runs once
 #ifdef HPCACHE_EVENT_LOG
