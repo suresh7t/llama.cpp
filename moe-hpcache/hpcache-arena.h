@@ -56,6 +56,7 @@ private:
     uint8_t *                              base = nullptr;      // 2 MiB aligned
     size_t                                 raw_bytes = 0;
     size_t                                 region_bytes = 0;
+    const char *                           page_kind = "";      // page size of the region, for the log
     size_t                                 n_pinned_bytes = 0;
     double                                 seconds = 0.0;
     pin_fn                                 pin;
