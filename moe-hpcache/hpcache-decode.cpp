@@ -3831,6 +3831,9 @@ void hpcache_decoder::fill_gtab() {
     if (!gtab_on) {
         return;
     }
+    if (opts.lane_pcie_us > 0.0f) {
+        lane_c3[2] = opts.lane_pcie_us;
+    }
     const char * fit = getenv("HPCACHE_LANE_FIT");
     lane_fit = fit == nullptr || atoi(fit) != 0;
     if (const char * m = getenv("HPCACHE_LANE_MODEL")) {

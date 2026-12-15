@@ -49,3 +49,10 @@ When the host arena probe worked, the JSON also has `expert_split`: `cpu_gb_per_
 expert matrix of the sample tensor), `pcie_gb_per_s` (the copy rate out of the locked region), `pcie_frac` (the share of
 the missed experts the GPU takes, `pcie / (pcie + cpu)`, between 0.1 and 0.8) and `pcie_max` (experts of the GPU path per
 layer). The provider uses them as the start values and adjusts the share while it runs.
+
+`gpu_us_per_pcie_expert` is the GPU lane's cost of one expert on the PCIe path, for an expert of the model's mean size. The
+probe copies 1 to 4 experts of the sample layer out of the locked region with the provider's copy kernel while
+`-stage-threads` CPU threads (default 6, -1 skips the probe) read another part of it, as the CPU expert pool does during
+decode, and fits the median times as fixed + per expert. The `host_arena` object keeps the raw fit (`stage_fixed_us`,
+`stage_us_per_expert`). The provider uses the value in its split table in place of the built-in one;
+`HPCACHE_LANE_MODEL` still overrides it.

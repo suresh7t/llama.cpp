@@ -55,6 +55,7 @@ struct hpcache_pool_options {
     int         pcie_win_max  = 6;                 // most experts per layer on that path for a window of several tokens
     bool        pcie_multi    = true;              // the PCIe path serves windows of several tokens too (HPCACHE_PCIE_MULTI=0 turns it off)
     float       pcie_frac     = 0.55f;             // start share of the missed experts of a layer
+    float       lane_pcie_us  = 0.0f;              // GPU lane cost of a PCIe expert from the calibration, 0: built-in model
     bool        pcie_adapt    = true;              // move the share toward balance from the measured GPU wait
     bool        arena         = true;              // read the expert tensors from the GGUF into one page-locked region
     size_t      pin_bytes     = 0;                 // most that is page-locked, 0 = all of it

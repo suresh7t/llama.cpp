@@ -689,10 +689,14 @@ extern "C" MOE_HPCACHE_EXPORT const llama_moe_provider_api * llama_moe_provider_
             if (split.pcie_max > 0) {
                 pool.pcie_max = split.pcie_max;
             }
+            if (split.gpu_us_per_pcie_expert > 0.0) {
+                pool.lane_pcie_us = float(split.gpu_us_per_pcie_expert);
+            }
             provider->log(GGML_LOG_LEVEL_INFO, "expert split from the calibration: CPU " +
                     std::to_string(split.cpu_gb_per_s).substr(0, 5) + " GB/s, PCIe " +
                     std::to_string(split.pcie_gb_per_s).substr(0, 5) + " GB/s, GPU share " +
-                    std::to_string(split.pcie_frac).substr(0, 4) + ", up to " + std::to_string(split.pcie_max) + " experts");
+                    std::to_string(split.pcie_frac).substr(0, 4) + ", up to " + std::to_string(split.pcie_max) + " experts" +
+                    (split.gpu_us_per_pcie_expert > 0.0 ? ", GPU lane " + std::to_string(int(split.gpu_us_per_pcie_expert)) + " us per PCIe expert" : ""));
         }
         if (!param("pcie_adapt").empty()) {
             pool.pcie_adapt = atoi(param("pcie_adapt").c_str()) != 0;
