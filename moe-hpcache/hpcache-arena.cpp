@@ -199,7 +199,16 @@ bool read_jobs(const std::string & path, std::vector<read_job> & jobs, uint64_t 
 
 uint8_t * region_alloc(size_t bytes) {
     void * p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return p == MAP_FAILED ? nullptr : static_cast<uint8_t *>(p);
+    if (p == MAP_FAILED) {
+        return nullptr;
+    }
+#ifdef MADV_HUGEPAGE
+    // 2 MiB pages: the CPU reads about 1 GiB of experts per token, 4 KiB pages miss the TLB
+    if (getenv("HPCACHE_NO_THP") == nullptr) {
+        madvise(p, bytes, MADV_HUGEPAGE);
+    }
+#endif
+    return static_cast<uint8_t *>(p);
 }
 
 void region_free(uint8_t * p, size_t bytes) {
