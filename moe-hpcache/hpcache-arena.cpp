@@ -147,7 +147,8 @@ bool read_jobs(const std::string & path, std::vector<read_job> & jobs, uint64_t 
     return ok;
 }
 
-uint8_t * region_alloc(size_t bytes) {
+uint8_t * region_alloc(size_t & bytes, const char *& pages) {
+    pages = "4 KiB";
     return static_cast<uint8_t *>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 }
 
@@ -197,15 +198,33 @@ bool read_jobs(const std::string & path, std::vector<read_job> & jobs, uint64_t 
     return ok;
 }
 
-uint8_t * region_alloc(size_t bytes) {
+// bytes is rounded up to the page size of the mapping, pages names that size
+uint8_t * region_alloc(size_t & bytes, const char *& pages) {
+#if defined(MAP_HUGETLB) && defined(MAP_HUGE_SHIFT)
+    // pages reserved by the admin (vm.nr_hugepages): 1 GiB, then 2 MiB; the kernel reserves them at mmap, so a short
+    // pool fails here and not at first touch
+    if (getenv("HPCACHE_NO_HUGETLB") == nullptr) {
+        static const struct { int shift; const char * name; } kinds[] = { { 30, "1 GiB reserved" }, { 21, "2 MiB reserved" } };
+        for (const auto & k : kinds) {
+            const size_t len = round_up(bytes, size_t(1) << k.shift);
+            void * p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | (k.shift << MAP_HUGE_SHIFT), -1, 0);
+            if (p != MAP_FAILED) {
+                bytes = len;
+                pages = k.name;
+                return static_cast<uint8_t *>(p);
+            }
+        }
+    }
+#endif
     void * p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
         return nullptr;
     }
+    pages = "4 KiB";
 #ifdef MADV_HUGEPAGE
     // 2 MiB pages: the CPU reads about 1 GiB of experts per token, 4 KiB pages miss the TLB
-    if (getenv("HPCACHE_NO_THP") == nullptr) {
-        madvise(p, bytes, MADV_HUGEPAGE);
+    if (getenv("HPCACHE_NO_THP") == nullptr && madvise(p, bytes, MADV_HUGEPAGE) == 0) {
+        pages = "2 MiB transparent";
     }
 #endif
     return static_cast<uint8_t *>(p);
@@ -335,7 +354,7 @@ bool hpcache_arena::open(const std::string & first_shard, size_t max_bytes, size
 
     // 3. the region
     raw_bytes = total + kGranule;
-    raw = region_alloc(raw_bytes);
+    raw = region_alloc(raw_bytes, page_kind);
     if (raw == nullptr) {
         raw_bytes = 0;
         error = "cannot allocate " + std::to_string(total >> 20) + " MiB";
@@ -384,9 +403,9 @@ bool hpcache_arena::open(const std::string & first_shard, size_t max_bytes, size
     }
     if (log) {
         char buf[256];
-        snprintf(buf, sizeof(buf), "arena: %zu %s tensors, %.2f GiB read in %.1f s (%.2f GB/s), %.2f GiB page-locked in %zu of %zu layers",
+        snprintf(buf, sizeof(buf), "arena: %zu %s tensors, %.2f GiB read in %.1f s (%.2f GB/s), %.2f GiB page-locked in %zu of %zu layers, %s pages",
                 tensors.size(), what, double(total) / (1ull << 30), seconds, double(total) / 1e9 / std::max(seconds, 1e-9),
-                double(n_pinned_bytes) / (1ull << 30), pinned.size(), layer_ranges.size());
+                double(n_pinned_bytes) / (1ull << 30), pinned.size(), layer_ranges.size(), page_kind);
         log(buf);
     }
     return true;
