@@ -14,6 +14,15 @@
 #define HPCACHE_LOG_ARG(x)
 #endif
 
+// functions that tools outside the DLL also call (llama-hpcache-calibrate)
+#if defined(_WIN32) && defined(moe_hpcache_EXPORTS)
+#define HPCACHE_CUDA_API __declspec(dllexport)
+#elif defined(_WIN32)
+#define HPCACHE_CUDA_API __declspec(dllimport)
+#else
+#define HPCACHE_CUDA_API
+#endif
+
 // pinned host memory that the GPU and the CPU follower share
 struct hpcache_doorbell {
     int n_embd = 0;
@@ -140,13 +149,13 @@ struct hpcache_swap_copy {
 };
 // allocates the chunk list once, for up to max_experts swapped experts per launch of n_tensors tensors of tensor_bytes each
 // (the largest per-expert sizes of any layer), so hpcache_cuda_swap_copy does not reallocate it during decode
-bool hpcache_cuda_swap_reserve(int device, const size_t * tensor_bytes, int n_tensors, int max_experts);
+HPCACHE_CUDA_API bool hpcache_cuda_swap_reserve(int device, const size_t * tensor_bytes, int n_tensors, int max_experts);
 // launches one kernel for all copies on the device's swap stream; false when it could not, then nothing was launched
-bool hpcache_cuda_swap_copy(int device, const hpcache_swap_copy * copies, int n);
+HPCACHE_CUDA_API bool hpcache_cuda_swap_copy(int device, const hpcache_swap_copy * copies, int n);
 // true when the last launched copies have landed
 bool hpcache_cuda_swap_done();
 // returns when the last launched copies have landed
-bool hpcache_cuda_swap_wait();
+HPCACHE_CUDA_API bool hpcache_cuda_swap_wait();
 
 // device ids: pool slot of each routed expert, 0 for a miss
 void hpcache_cuda_remap_ids(void * stream, const int32_t * ids, const int32_t * table, int k, int32_t miss, int32_t * out);

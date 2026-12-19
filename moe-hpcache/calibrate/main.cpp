@@ -791,13 +791,13 @@ static void region_free(void * p, size_t bytes) {
 // layer, group_bytes) out of the locked region while n_threads CPU threads stream from another part of it, as the CPU expert
 // pool does during decode: the two share the DRAM, and an idle-machine copy rate is too optimistic. The median time of each
 // g = 1..4 is fitted as fixed + g * per expert.
-static void probe_stage(uint8_t * base, size_t registered, size_t group_bytes, int device, int n_threads, host_arena_result & r) {
+static void probe_stage(uint8_t * base, size_t registered, size_t slice_bytes, size_t group_bytes, int device, int n_threads, host_arena_result & r) {
     const int    max_g  = 4;
     const size_t bytes  = group_bytes / 16 * 16;
     const size_t stride = (group_bytes + 4095) / 4096 * 4096;
     const size_t span   = registered / 2;   // the copies read the first half, the CPU threads the second
     const size_t n_pos  = span / stride;
-    if (bytes == 0 || n_pos < size_t(max_g) * 16) {
+    if (bytes == 0 || bytes > slice_bytes || n_pos < size_t(max_g) * 16) {
         return;
     }
     void * dst = nullptr;
@@ -835,9 +835,18 @@ static void probe_stage(uint8_t * base, size_t registered, size_t group_bytes, i
     for (int rep = -4; rep < reps && ok; ++rep) {   // four rounds of warm-up
         for (int g = 1; g <= max_g && ok; ++g) {
             hpcache_swap_copy copies[max_g];
-            for (int j = 0; j < g; ++j) {
-                next = (next + 7919) % n_pos;   // fresh memory every copy, as with missed experts
-                copies[j] = { base + next * stride, static_cast<uint8_t *>(dst) + size_t(j) * bytes, bytes };
+            for (int j = 0; j < g && ok; ++j) {
+                // fresh memory every copy, as with missed experts; a copy stays in one registered slice
+                do {
+                    next = (next + 7919) % n_pos;
+                } while ((next * stride) / slice_bytes != (next * stride + bytes - 1) / slice_bytes);
+                // the kernel reads the device address of the mapped memory, on Windows it is not the host address
+                void * src = nullptr;
+                ok = cudaHostGetDevicePointer(&src, base + next * stride, 0) == cudaSuccess;
+                copies[j] = { src, static_cast<uint8_t *>(dst) + size_t(j) * bytes, bytes };
+            }
+            if (!ok) {
+                break;
             }
             const auto t0 = std::chrono::steady_clock::now();
             ok = hpcache_cuda_swap_copy(device, copies, g) && hpcache_cuda_swap_wait();
@@ -974,7 +983,7 @@ static host_arena_result probe_host_arena(size_t expert_bytes, size_t group_byte
         }
         cudaFree(dev_buf);
         if (usable && stage_threads >= 0) {
-            probe_stage(base, registered, group_bytes, best, stage_threads, result);
+            probe_stage(base, registered, result.slice_bytes, group_bytes, best, stage_threads, result);
         }
     }
     for (size_t off = 0; off < registered; off += result.slice_bytes) {
