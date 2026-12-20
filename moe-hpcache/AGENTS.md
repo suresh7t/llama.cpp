@@ -28,6 +28,13 @@ such files in the repository, in the system temp directory, or in the session sc
   admission simulators (`sim2.py` to `sim4.py`, `sw4.py`; run from that folder), the 16K test prompt, routing traces,
   and `logs/` with the `.out`/`.err` of earlier runs.
 
+## Benchmark rules
+
+- Benchmark with real text through `llama-server`, for single user and multi-user. Each user sends a real prompt.
+- Do not report numbers from random-token tools such as `llama-batched-bench` (it decodes `std::rand() % n_vocab`). Random tokens route to few experts, so the expert pool hit rate and the speed look too high.
+- Compare against other engines the same way: real prompts in their server or batch mode.
+- `llama-cli` and random-token runs are for diagnosis only. Label them as such.
+
 ## Expert arena (hpcache-arena)
 
 The provider reads the expert tensors from the GGUF itself (unbuffered, 2 MiB requests) into one page-locked region and
