@@ -4,8 +4,15 @@ Reference measurements for moe-hpcache. Record new runs here with date, command 
 
 ## Machine
 
-- RTX 3060 Ti 8 GiB (CUDA0, PCIe 4.0 x16), display on GTX 1050 (not used for compute), Windows 11.
-- Model: Qwen3.8-Flash-Next-GSQ-RCO IQ3_XXS (70.62 GiB, 48 MoE layers, 512 experts, 10 used).
+Current:
+- GPU: RTX 5060 Ti 16 GiB (CUDA0, sm_120), PCIe 4.0 x8 (the card is PCIe 5.0, the host is 4.0). Display on GTX 1050 (not used for compute).
+- CPU: Intel Core i7-11700F, 8 cores / 16 threads (AVX-512).
+- RAM: 96 GB DDR4 (2x16 + 2x32 GB) at 3200 MT/s.
+- Windows 11 Pro, NVIDIA driver 581.08, MSVC build (VS 2022).
+
+Earlier sections (2026-10) ran on an RTX 3060 Ti 8 GiB (CUDA0, PCIe 4.0 x16), display on GTX 1050; RAM 64 GB at 3200, then 96 GB (see "RAM upgrade" below).
+
+Model: Qwen3.8-Flash-Next-GSQ-RCO IQ3_XXS (70.62 GiB, 48 MoE layers, 512 experts, 10 used).
 
 ## Strata (reference engine), 2026-10-11
 
@@ -582,3 +589,42 @@ The pool is sized before the decode compute buffer exists, so the provider tries
   `reserve_mib=1000` the pool starts at 993 slots, grows to 1289, same speed. Nothing more to gain on this card under
   Windows; the driver branch 581 is the last one for Pascal (the display card), newer drivers show no change to the budget in
   their notes.
+
+## Server benchmark with real text against Strata (2026-12-19/20, RTX 5060 Ti 16 GiB, Windows, driver 581.08)
+
+Rule (see `AGENTS.md`, "Benchmark rules"): real prompts through a server, never random tokens. `llama-batched-bench` decodes `std::rand() % n_vocab`, which routes to few experts: at 4 users it showed 110-114 t/s with a 89-93% pool hit rate, against 83 t/s and 75-78% on real text.
+
+Conditions:
+- Model Qwen3.8-Flash-Next-GSQ-RCO IQ3_XXS, CUDA0 only, 96 GB RAM, greedy, thinking off, 8 prompts of different topics (B-tree, merge intervals code, TCP vs QUIC, history of pi, French Revolution, attention, apple pie recipe, life cycle of a star).
+- Ours: `llama-server -c 32768 -ctk q8_0 -ctv q8_0 -t 8 -ub 128 -bs --moe-provider hpcache` (pm2 provider args), MTP with the Q4_0 MTP head (`--spec-type draft-mtp --spec-draft-n-max 1`). Raw chat markup through a pass-through template.
+- Strata 0.1.85 (`build-1219`): its own server (`terminal/serve/server.py --engine strata`), `--max-context 32768 --kv int8 --expert-cache auto`, `"drafting": "off"` or `"mtp"` set in the config (the default `auto` chooses by itself), `--batch-mtp` for MTP with several users.
+- Speed: the server's `timings`. Multi-user: total tokens over the decode window (first prompt done to last finish).
+- Scripts: `devspace\claude\steps\mu_server.ps1` (`-single` for one user), `su_server.py`, `mu_server.py`; Strata `devspace\claude\strata_bench\su1220\su.ps1`, `mu.ps1`.
+
+### Single user (1 slot, 8 prompts one after the other, 256 tokens each)
+
+| Engine | No MTP (mean, range) | MTP1 (mean, range) | MTP1 drafts accepted |
+|---|---|---|---|
+| Ours | 46.0 (44.8-48.2) | 58.0 (55.5-60.1) | 81% |
+| Strata | 49.0 (45.7-52.8) | 63.7 (59.7-67.4) | 80% |
+
+Strata leads one user by 3 t/s (no MTP) and 6 t/s (MTP1), on every prompt. Acceptance is the same, so the gap is the step time. Strata's expert cache hit is 78-85% on these prompts; ours was 71.5% on a single user real-text run.
+
+### Multi-user (8 slots, N users at the same time, 128 tokens each, total t/s)
+
+| Users | Ours no MTP | Strata no MTP | Ours MTP1 | Strata MTP1 |
+|---|---|---|---|---|
+| 1 | 47.4 | 37.7 | 53.1 | 40.9 |
+| 2 | 67.3 | 38.6 | 65.4 | 38.7 |
+| 3 | 76.7 | 41.8 | 65.6 | 41.5 |
+| 4 | 83.2 | 44.5 | 66.9 | 39.0 |
+| 5 | 77.3 | 46.5 | 72.1 | 41.3 |
+| 6 | 81.1 | 47.2 | 70.6 | 40.5 |
+| 7 | 79.6 | 48.0 | 70.3 | 40.7 |
+| 8 | 83.2 | 47.6 | 73.3 | 39.9 |
+
+With several users we are far ahead of Strata: 1.7x at 2 users and about 1.75x at 4 to 8 users without MTP (83 against 48 t/s at 8), and 1.8x with MTP1 at 8 users (73 against 40 t/s). We reach about 80 t/s at 3-4 users; Strata stays below 50.
+- Strata's slots take VRAM from its expert cache: with 8 slots, even one user drops from 49.0 to 37.7 t/s and its hit rate falls to about 57-73%. Our 8-slot server gives 47.4 t/s for one user (46.0 with 1 slot).
+- MTP does not help either engine with several users: from 2-3 users, no MTP is faster. Our fused MTP rounds apply to one sequence only.
+- At 8 users our first server crashed (`ggml_new_object: not enough space`): the provider's per-token window loop overflowed the graph node budget. Fixed in `graph_max_nodes()` (core commit).
+- Our limit with several users is the CPU lane: at 4 users the CPU experts take 16-23 ms of a 37-48 ms step, with about 41 swaps per step.
